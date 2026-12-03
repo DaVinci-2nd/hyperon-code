@@ -1,7 +1,7 @@
 import * as api from "../api";
 import { renderMarkdown } from "../markdown";
 import { state } from "../state";
-import type { Attachment, Message, Part } from "../types";
+import type { Attachment, FetchMeta, Message, Part, SearchHit } from "../types";
 import { fmtSize } from "./attach";
 import { copyText } from "./copy";
 import { el } from "./dom";
@@ -39,11 +39,12 @@ function attachmentNode(a: Attachment): HTMLElement {
 function foldBlock(
   label: string,
   body: HTMLElement,
-  extraClass = ""
+  extraClass = "",
+  open = true
 ): HTMLDetailsElement {
   const details = document.createElement("details");
   details.className = `fold-block ${extraClass}`.trim();
-  details.open = true;
+  details.open = open;
   const summary = document.createElement("summary");
   summary.className = "fold-head";
   summary.textContent = label;
@@ -183,8 +184,120 @@ function subagentPart(part: Part): HTMLElement {
   return foldBlock(subagentHead(part), flow, "subagent-block");
 }
 
+// meta 是后端给的 JSON
+function partMeta(part: Part): Record<string, unknown> {
+  if (!part.meta) return {};
+  try {
+    const parsed = JSON.parse(part.meta) as unknown;
+    return parsed && typeof parsed === "object"
+      ? (parsed as Record<string, unknown>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+// 日期只留日期部分
+function shortDate(text: string): string {
+  const iso = /^\d{4}-\d{2}-\d{2}/.exec(text);
+  if (iso) return iso[0];
+  return text.length > 16 ? `${text.slice(0, 16)}…` : text;
+}
+
+function fmtChars(n: number): string {
+  if (n >= 10_000) return `${(n / 10_000).toFixed(1)}万`;
+  return String(n);
+}
+
+// 搜索结果列成可点的来源
+function searchPart(part: Part): HTMLElement {
+  const body = el("div", "search-list");
+  const meta = partMeta(part);
+  const hits = Array.isArray(meta.results) ? (meta.results as SearchHit[]) : [];
+  if (part.running) {
+    body.appendChild(el("div", "empty-hint", "搜索中…"));
+  } else if (!part.ok) {
+    textChunks(part.detail, "tool-output").forEach((pre) => {
+      body.appendChild(pre);
+    });
+  } else if (hits.length === 0) {
+    body.appendChild(el("div", "empty-hint", part.detail || "没有搜到结果"));
+  }
+  hits.forEach((hit, index) => {
+    const item = el("div", "search-item");
+    const head = el("div", "search-item-head");
+    head.appendChild(el("span", "search-index", String(index + 1)));
+    const link = el("a", "search-link", hit.title || hit.url);
+    if (/^https?:\/\//i.test(hit.url)) {
+      link.href = hit.url;
+      link.title = hit.url;
+    }
+    head.appendChild(link);
+    if (hit.published) {
+      head.appendChild(el("span", "search-date", shortDate(hit.published)));
+    }
+    item.appendChild(head);
+    if (hit.snippet) {
+      item.appendChild(el("div", "search-snippet", hit.snippet));
+    }
+    body.appendChild(item);
+  });
+  const mark = part.running ? "…" : part.ok ? "✓" : "✕";
+  return foldBlock(`${mark} ${part.summary}`, body, "tool-block search-block");
+}
+
+// 头几行元信息之后才是正文
+function fetchBody(part: Part, fresh: boolean): string {
+  if (!fresh || !part.detail) return part.detail;
+  const at = part.detail.indexOf("\n\n");
+  return at >= 0 ? part.detail.slice(at + 2) : part.detail;
+}
+
+function fetchPart(part: Part): HTMLElement {
+  const body = el("div", "web-body");
+  const meta = partMeta(part) as Partial<FetchMeta>;
+  if (part.running) {
+    body.appendChild(el("div", "empty-hint", "读取中…"));
+  } else {
+    const info: string[] = [];
+    if (meta.url) info.push(meta.url);
+    if (meta.content_type) info.push(meta.content_type);
+    if (meta.chars) info.push(`${fmtChars(meta.chars)} 字`);
+    if (meta.truncated) info.push("已截断");
+    if (info.length > 0) body.appendChild(el("div", "web-meta", info.join(" · ")));
+    if (meta.note) {
+      body.appendChild(
+        el("div", "web-note", `解析服务不可用 已本地直取 ${meta.note}`)
+      );
+    }
+    const text = fetchBody(part, Boolean(meta.url));
+    if (!text) {
+      body.appendChild(el("div", "empty-hint", "无内容"));
+    } else if (part.ok && meta.format === "markdown") {
+      const content = el("div", "msg-body web-content");
+      content.innerHTML = renderMarkdown(text);
+      chunkize(content);
+      body.appendChild(content);
+    } else {
+      textChunks(text, "tool-output").forEach((pre) => {
+        body.appendChild(pre);
+      });
+    }
+  }
+  const mark = part.running ? "…" : part.ok ? "✓" : "✕";
+  // 网页正文默认折叠
+  return foldBlock(
+    `${mark} ${part.summary}`,
+    body,
+    "tool-block web-block",
+    part.running || (meta.chars ?? 0) < 3000
+  );
+}
+
 function toolPart(part: Part): HTMLElement {
   if (part.tool_name === "agent") return subagentPart(part);
+  if (part.tool_name === "websearch") return searchPart(part);
+  if (part.tool_name === "fetch") return fetchPart(part);
   const body = el("div", "tool-body");
   const MARKER = "---diff---";
 
@@ -437,6 +550,14 @@ function withFeedback(button: HTMLElement, text: string): void {
 function bindMessageActions(box: HTMLElement): void {
   box.addEventListener("click", (event) => {
     const target = event.target as HTMLElement;
+    // 外链一律交给系统浏览器
+    const link = target.closest("a") as HTMLAnchorElement | null;
+    const href = link?.getAttribute("href") ?? "";
+    if (link && /^https?:\/\//i.test(href)) {
+      event.preventDefault();
+      void api.openUrl(href);
+      return;
+    }
     const codeBtn = target.closest(".code-copy") as HTMLElement | null;
     if (codeBtn) {
       const block = codeBtn.closest(".code-block");

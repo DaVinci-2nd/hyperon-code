@@ -1,10 +1,13 @@
 mod approval;
 mod chat;
+mod html;
 mod presets;
 mod rollback;
+mod search;
 mod store;
 mod subagent;
 mod tools;
+mod web;
 
 use approval::Pending;
 use chat::ChatMessage;
@@ -13,9 +16,10 @@ use serde::Serialize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
-use store::{Attachment, Database, Message, Part, Project, Provider, Session, SessionTools, Settings, BUILTIN_PROJECT_ID};
+use store::{Attachment, Database, Message, Part, Project, Provider, SearchProvider, Session, SessionTools, Settings, BUILTIN_PROJECT_ID};
 use tauri::ipc::Channel;
 use tauri::{AppHandle, State};
+use web::WebCtx;
 
 pub struct AppState {
     pending: Arc<Pending>,
@@ -46,6 +50,7 @@ fn cancel_message(state: State<'_, AppState>) {
 struct Snapshot {
     settings: Settings,
     providers: Vec<Provider>,
+    search_providers: Vec<SearchProvider>,
     projects: Vec<Project>,
     sessions: Vec<Session>,
     messages: Vec<Message>,
@@ -63,6 +68,7 @@ fn load_all(app: AppHandle) -> Result<Snapshot, String> {
     Ok(Snapshot {
         settings: db.settings,
         providers: db.providers,
+        search_providers: db.search_providers,
         projects: db.projects,
         sessions: db.sessions,
         messages: db.messages,
@@ -111,6 +117,46 @@ fn update_provider(app: AppHandle, provider: Provider) {
 fn delete_provider(app: AppHandle, id: String) {
     let mut db = store::load(&app);
     db.providers.retain(|p| p.id != id);
+    store::save(&app, &db);
+}
+
+#[tauri::command]
+fn list_search_presets() -> Vec<search::SearchPreset> {
+    search::SEARCH_PRESETS.to_vec()
+}
+
+#[tauri::command]
+fn add_search_provider(app: AppHandle, provider: SearchProvider) -> Result<SearchProvider, String> {
+    let mut db = store::load(&app);
+    let mut p = provider;
+    if p.id.is_empty() {
+        p.id = store::new_id();
+    }
+    db.search_providers.push(p.clone());
+    store::save(&app, &db);
+    Ok(p)
+}
+
+#[tauri::command]
+fn update_search_provider(app: AppHandle, provider: SearchProvider) {
+    let mut db = store::load(&app);
+    if let Some(slot) = db.search_providers.iter_mut().find(|p| p.id == provider.id) {
+        *slot = provider;
+    }
+    store::save(&app, &db);
+}
+
+#[tauri::command]
+fn delete_search_provider(app: AppHandle, id: String) {
+    let mut db = store::load(&app);
+    db.search_providers.retain(|p| p.id != id);
+    // 默认项一并撤掉
+    if db.settings.search_provider == id {
+        db.settings.search_provider = String::new();
+    }
+    if db.settings.fetch_provider == id {
+        db.settings.fetch_provider = String::new();
+    }
     store::save(&app, &db);
 }
 
@@ -360,6 +406,64 @@ fn rollback_apply(
     let report = rollback::apply(&mut db, &session_id, &message_id)?;
     store::save(&app, &db);
     Ok(report)
+}
+
+// 按设置挑出默认供应商
+fn web_ctx(db: &Database) -> WebCtx {
+    if !db.settings.web_search {
+        return WebCtx::default();
+    }
+    let pick = |id: &str| {
+        db.search_providers
+            .iter()
+            .find(|p| !id.is_empty() && p.id == id)
+            .cloned()
+    };
+    // 默认项缺失时回落到首个可搜索的供应商
+    let search = pick(&db.settings.search_provider).or_else(|| {
+        db.search_providers
+            .iter()
+            .find(|p| search::supports(&p.protocol, "search"))
+            .cloned()
+    });
+    // 解析服务留空即本地直取
+    let reader = pick(&db.settings.fetch_provider)
+        .filter(|p| search::supports(&p.protocol, "extract"));
+    WebCtx { search, reader }
+}
+
+// 外链交给系统浏览器
+#[tauri::command]
+fn open_url(url: String) -> Result<(), String> {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return Err("不是网页地址".to_string());
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if (scheme != "http" && scheme != "https") || host.is_empty() {
+        return Err("仅支持 http 与 https 地址".to_string());
+    }
+    spawn_open(&url).map_err(|e| e.to_string())
+}
+
+// 不弹出控制台窗口
+#[cfg(windows)]
+fn spawn_open(url: &str) -> std::io::Result<()> {
+    use std::os::windows::process::CommandExt;
+    std::process::Command::new("rundll32")
+        .args(["url.dll,FileProtocolHandler", url])
+        .creation_flags(0x08000000)
+        .spawn()
+        .map(|_| ())
+}
+
+#[cfg(target_os = "macos")]
+fn spawn_open(url: &str) -> std::io::Result<()> {
+    std::process::Command::new("open").arg(url).spawn().map(|_| ())
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn spawn_open(url: &str) -> std::io::Result<()> {
+    std::process::Command::new("xdg-open").arg(url).spawn().map(|_| ())
 }
 
 pub(crate) fn estimate_tokens(text: &str) -> u64 {
@@ -659,10 +763,11 @@ fn estimate_context(
         .or_else(|| db.providers.first())
         .map(|p| p.protocol.clone())
         .unwrap_or_else(|| "openai".to_string());
+    let with_search = web_ctx(&db).search.is_some();
     let tools_json = match protocol.as_str() {
-        "anthropic" => tools::anthropic_tools(false),
-        "gemini" => tools::gemini_tools(false),
-        _ => tools::openai_tools(false),
+        "anthropic" => tools::anthropic_tools(false, with_search),
+        "gemini" => tools::gemini_tools(false, with_search),
+        _ => tools::openai_tools(false, with_search),
     };
     total += estimate_tokens(&tools_json.to_string());
 
@@ -723,7 +828,7 @@ async fn send_message(
     let started = Instant::now();
     let assistant_id = store::new_id();
     let user_id = store::new_id();
-    let (provider, mut history, root, system_prompt, subagent_prompt, inline_ids, model, inject) = {
+    let (provider, mut history, root, system_prompt, subagent_prompt, inline_ids, model, inject, web) = {
         let mut db = store::load(&app);
         if !db.sessions.iter().any(|s| s.id == session_id) {
             return Err("会话不存在".to_string());
@@ -793,6 +898,7 @@ async fn send_message(
             .find(|s| s.id == session_id)
             .map(|s| s.tools.prompt_inject.clone())
             .unwrap_or_default();
+        let web = web_ctx(&db);
         db.messages.push(Message {
             id: assistant_id.clone(),
             session_id: session_id.clone(),
@@ -817,6 +923,7 @@ async fn send_message(
             inline_ids,
             model,
             inject,
+            web,
         )
     };
 
@@ -847,6 +954,7 @@ async fn send_message(
         cancel: state.cancel.clone(),
         readonly: false,
         subagent_prompt,
+        web,
     };
 
     let result = chat::stream(
@@ -939,6 +1047,11 @@ pub fn run() {
             add_provider,
             update_provider,
             delete_provider,
+            list_search_presets,
+            add_search_provider,
+            update_search_provider,
+            delete_search_provider,
+            open_url,
             create_project,
             update_project,
             reorder_projects,

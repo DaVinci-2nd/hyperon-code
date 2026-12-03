@@ -59,6 +59,7 @@ pub async fn run(
         cancel,
         readonly: true,
         subagent_prompt: String::new(),
+        web: crate::web::WebCtx::default(),
     };
 
     match chat::stream(provider, &mut messages, system_prompt, inner, &ctx).await {

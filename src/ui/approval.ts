@@ -6,6 +6,7 @@ const KIND_LABEL: Record<string, string> = {
   edit: "编辑文件",
   bash: "执行命令",
   fetch: "获取网页",
+  search: "联网搜索",
   read: "读取",
   agent: "子代理（只读）",
 };

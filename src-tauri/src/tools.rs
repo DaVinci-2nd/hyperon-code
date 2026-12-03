@@ -1,3 +1,4 @@
+use crate::web::WebCtx;
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{BufRead, BufReader};
@@ -54,8 +55,13 @@ pub const TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "fetch",
-        desc: "取网页",
-        params: r#"{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}"#,
+        desc: "取网页转 Markdown 可选 format=text/html 与 timeout 秒",
+        params: r#"{"type":"object","properties":{"url":{"type":"string","description":"完整的 http 或 https 地址"},"format":{"type":"string","enum":["markdown","text","html"],"description":"返回格式 默认 markdown"},"timeout":{"type":"integer","description":"等待秒数 默认 30 最大 120"}},"required":["url"]}"#,
+    },
+    ToolSpec {
+        name: "websearch",
+        desc: "联网搜索 用于获取知识截止后的新信息 结果带来源链接 可用 fetch 继续读取",
+        params: r#"{"type":"object","properties":{"query":{"type":"string","description":"搜索词"},"count":{"type":"integer","description":"条数 默认 8 最多 20"},"days":{"type":"integer","description":"只看最近多少天内的结果 可省略"}},"required":["query"]}"#,
     },
     ToolSpec {
         name: "agent",
@@ -65,7 +71,7 @@ pub const TOOLS: &[ToolSpec] = &[
 ];
 
 pub fn is_readonly(tool: &str) -> bool {
-    matches!(tool, "read" | "list" | "find" | "grep" | "fetch")
+    matches!(tool, "read" | "list" | "find" | "grep" | "fetch" | "websearch")
 }
 
 pub fn needs_approval(tool: &str) -> bool {
@@ -82,12 +88,15 @@ pub fn title(text: &str) -> String {
         .collect()
 }
 
-fn tool_specs(readonly: bool) -> impl Iterator<Item = &'static ToolSpec> {
-    TOOLS.iter().filter(move |t| !readonly || is_readonly(t.name))
+// 联网搜索只在拿到供应商时提供给模型
+fn tool_specs(readonly: bool, with_search: bool) -> impl Iterator<Item = &'static ToolSpec> {
+    TOOLS.iter().filter(move |t| {
+        (!readonly || is_readonly(t.name)) && (t.name != "websearch" || with_search)
+    })
 }
 
-pub fn openai_tools(readonly: bool) -> Value {
-    let list: Vec<Value> = tool_specs(readonly)
+pub fn openai_tools(readonly: bool, with_search: bool) -> Value {
+    let list: Vec<Value> = tool_specs(readonly, with_search)
         .map(|t| {
             json!({
                 "type": "function",
@@ -102,8 +111,8 @@ pub fn openai_tools(readonly: bool) -> Value {
     Value::Array(list)
 }
 
-pub fn anthropic_tools(readonly: bool) -> Value {
-    let list: Vec<Value> = tool_specs(readonly)
+pub fn anthropic_tools(readonly: bool, with_search: bool) -> Value {
+    let list: Vec<Value> = tool_specs(readonly, with_search)
         .map(|t| {
             json!({
                 "name": t.name,
@@ -115,8 +124,8 @@ pub fn anthropic_tools(readonly: bool) -> Value {
     Value::Array(list)
 }
 
-pub fn gemini_tools(readonly: bool) -> Value {
-    let list: Vec<Value> = tool_specs(readonly)
+pub fn gemini_tools(readonly: bool, with_search: bool) -> Value {
+    let list: Vec<Value> = tool_specs(readonly, with_search)
         .map(|t| {
             json!({
                 "name": t.name,
@@ -212,9 +221,14 @@ pub fn preview(name: &str, args: &Value, root: Option<&str>) -> ApprovalPreview 
             }
         }
         "fetch" => ApprovalPreview {
-            summary: format!("取 {}", args["url"].as_str().unwrap_or("")),
+            summary: format!("读取 {}", args["url"].as_str().unwrap_or("")),
             detail: String::new(),
             kind: "fetch".to_string(),
+        },
+        "websearch" => ApprovalPreview {
+            summary: format!("搜索 {}", args["query"].as_str().unwrap_or("")),
+            detail: String::new(),
+            kind: "search".to_string(),
         },
         "agent" => {
             let prompt = args["prompt"].as_str().unwrap_or("");
@@ -308,10 +322,21 @@ fn change_detail(old: &str, new: &str) -> String {
     raw
 }
 
-pub fn execute(name: &str, args: &Value, root: Option<&str>) -> String {
-    match run(name, args, root) {
-        Ok(s) => s,
-        Err(e) => format!("error: {e}"),
+// 正文进上下文
+// meta 只给界面
+pub struct Executed {
+    pub text: String,
+    pub meta: String,
+    pub change: Option<FileChangeInfo>,
+}
+
+impl Executed {
+    pub fn plain(text: String) -> Self {
+        Self {
+            text,
+            meta: String::new(),
+            change: None,
+        }
     }
 }
 
@@ -319,9 +344,11 @@ pub fn execute_tracked(
     name: &str,
     args: &Value,
     root: Option<&str>,
-) -> (String, Option<FileChangeInfo>) {
+    web: &WebCtx,
+) -> Executed {
     if name != "write" && name != "edit" {
-        return (execute(name, args, root), None);
+        return run(name, args, root, web)
+            .unwrap_or_else(|e| Executed::plain(format!("error: {e}")));
     }
 
     let path = args["path"].as_str().unwrap_or("");
@@ -330,25 +357,38 @@ pub fn execute_tracked(
     let before = snapshot(&abs);
     let recorded = before.is_ok();
     let before = before.ok().flatten();
-    let output = match run(name, args, root) {
-        Ok(s) => s,
-        Err(e) => format!("error: {e}"),
-    };
-    if output.starts_with("error:") {
-        return (output, None);
+    let mut output = run(name, args, root, web)
+        .unwrap_or_else(|e| Executed::plain(format!("error: {e}")));
+    if output.text.starts_with("error:") {
+        return output;
     }
     let after = fs::read_to_string(&abs).unwrap_or_default();
-    let info = FileChangeInfo {
+    output.change = Some(FileChangeInfo {
         path: abs.display().to_string(),
         existed,
         before,
         after,
         recorded,
-    };
-    (output, Some(info))
+    });
+    output
 }
 
-fn run(name: &str, args: &Value, root: Option<&str>) -> Result<String, String> {
+// 联网工具交给 web 模块
+fn run(name: &str, args: &Value, root: Option<&str>, web: &WebCtx) -> Result<Executed, String> {
+    match name {
+        "fetch" | "websearch" => {
+            let found = crate::web::execute(name, args, web)?;
+            Ok(Executed {
+                text: found.detail,
+                meta: found.meta,
+                change: None,
+            })
+        }
+        other => run_local(other, args, root).map(Executed::plain),
+    }
+}
+
+fn run_local(name: &str, args: &Value, root: Option<&str>) -> Result<String, String> {
     match name {
         "read" => {
             let path = args["path"].as_str().ok_or("缺 path")?;
@@ -473,10 +513,6 @@ fn run(name: &str, args: &Value, root: Option<&str>) -> Result<String, String> {
             }
             Ok(text)
         }
-        "fetch" => {
-            let url = args["url"].as_str().ok_or("缺 url")?;
-            ureq_get(url)
-        }
         _ => Err(format!("未知工具 {name}")),
     }
 }
@@ -586,14 +622,6 @@ fn read_stream<R: std::io::Read>(
             Err(_) => break,
         }
     }
-}
-
-fn ureq_get(url: &str) -> Result<String, String> {
-    let client = reqwest::blocking::Client::builder()
-        .build()
-        .map_err(|e| e.to_string())?;
-    let resp = client.get(url).send().map_err(|e| e.to_string())?;
-    resp.text().map_err(|e| e.to_string())
 }
 
 fn walk(dir: &Path, pattern: &str, out: &mut Vec<String>) {

@@ -10,6 +10,7 @@ export interface Part {
   tool_args?: string;
   children?: Part[];
   running?: boolean;
+  meta?: string;
 }
 
 export interface Attachment {
@@ -94,6 +95,27 @@ export interface Provider {
   preset: string;
 }
 
+export interface SearchProvider {
+  id: string;
+  name: string;
+  protocol: string;
+  base_url: string;
+  api_key: string;
+  level: string;
+  preset: string;
+}
+
+export interface SearchPreset {
+  id: string;
+  name: string;
+  protocol: string;
+  base_url: string;
+  kinds: string[];
+  levels: string[];
+  key_optional: boolean;
+  key_url: string;
+}
+
 export interface ModelSpec {
   id: string;
   thinking: string[];
@@ -120,14 +142,37 @@ export interface Settings {
   subagent_prompt: string;
   strip_thinking: boolean;
   strip_duplicate_tool_results: boolean;
+  web_search: boolean;
+  search_provider: string;
+  fetch_provider: string;
 }
 
 export interface Snapshot {
   settings: Settings;
   providers: Provider[];
+  search_providers: SearchProvider[];
   projects: Project[];
   sessions: Session[];
   messages: Message[];
+}
+
+export interface SearchHit {
+  title: string;
+  url: string;
+  snippet: string;
+  published?: string;
+}
+
+export interface FetchMeta {
+  provider: string;
+  url: string;
+  title: string;
+  content_type: string;
+  chars: number;
+  truncated: boolean;
+  format: string;
+  charset?: string;
+  note?: string;
 }
 
 export type MainTab = "chat" | "plugins" | "settings";
@@ -161,6 +206,7 @@ export type StreamEvent =
       id: string;
       summary: string;
       detail: string;
+      meta: string;
       tool: string;
       ok: boolean;
     }

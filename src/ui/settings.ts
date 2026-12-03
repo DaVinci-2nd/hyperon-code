@@ -1,6 +1,6 @@
 import * as api from "../api";
-import { state } from "../state";
-import type { ModelInfo, Provider } from "../types";
+import { searchSpec, state } from "../state";
+import type { ModelInfo, Provider, SearchProvider, Settings } from "../types";
 import { el, field, openModal, option } from "./dom";
 
 const THINK_OPTIONS: Array<[string, string]> = [
@@ -25,9 +25,55 @@ const PROTOCOL_OPTIONS: Array<[string, string]> = [
   ["gemini", "Gemini"],
 ];
 
+const SEARCH_LEVEL_LABEL: Record<string, string> = {
+  fast: "快速",
+  standard: "标准",
+  advanced: "深度",
+};
+
 async function reloadProviders(): Promise<void> {
   const snap = await api.loadAll();
   state.providers = snap.providers;
+}
+
+async function reloadSearchProviders(): Promise<void> {
+  const snap = await api.loadAll();
+  state.searchProviders = snap.search_providers;
+  state.settings = snap.settings;
+}
+
+function canSearch(p: SearchProvider): boolean {
+  return searchSpec(p.protocol)?.kinds.includes("search") === true;
+}
+
+function canExtract(p: SearchProvider): boolean {
+  return searchSpec(p.protocol)?.kinds.includes("extract") === true;
+}
+
+// 与后端的回落规则一致
+function defaultSearchId(): string {
+  if (state.searchProviders.some((p) => p.id === state.settings.search_provider)) {
+    return state.settings.search_provider;
+  }
+  return state.searchProviders.find(canSearch)?.id ?? "";
+}
+
+function providerSelect(
+  providers: SearchProvider[],
+  current: string,
+  emptyLabel: string,
+  onChange: (value: string) => Promise<void>
+): HTMLSelectElement {
+  const select = el("select", "setting-select");
+  select.appendChild(option(emptyLabel, ""));
+  providers.forEach((p) => {
+    const opt = option(p.name, p.id);
+    if (p.id === current) opt.selected = true;
+  });
+  select.addEventListener("change", () => {
+    void onChange(select.value);
+  });
+  return select;
 }
 
 function openProviderForm(existing: Provider | null, onDone: () => void): void {
@@ -258,18 +304,26 @@ function buildPromptPane(): HTMLElement {
   return pane;
 }
 
-function switchRow(
+function settingRow(
   name: string,
   desc: string,
-  on: boolean,
-  onChange: (value: boolean) => Promise<void>
+  control: HTMLElement
 ): HTMLElement {
   const row = el("div", "setting-row");
   const textWrap = el("div", "setting-text");
   textWrap.appendChild(el("div", "setting-name", name));
   textWrap.appendChild(el("div", "setting-desc", desc));
   row.appendChild(textWrap);
+  row.appendChild(control);
+  return row;
+}
 
+function switchRow(
+  name: string,
+  desc: string,
+  on: boolean,
+  onChange: (value: boolean) => Promise<void>
+): HTMLElement {
   const toggle = el("button", "switch");
   if (on) toggle.classList.add("is-on");
   toggle.addEventListener("click", async () => {
@@ -277,8 +331,7 @@ function switchRow(
     toggle.classList.toggle("is-on", next);
     await onChange(next);
   });
-  row.appendChild(toggle);
-  return row;
+  return settingRow(name, desc, toggle);
 }
 
 function buildSendPane(): HTMLElement {
@@ -321,6 +374,7 @@ export function buildSettings(onChange: () => void): HTMLElement {
   const side = el("div", "settings-side");
   const tabs: Array<[string, () => HTMLElement]> = [
     ["模型供应", () => buildProviderPane(onChange)],
+    ["联网搜索", () => buildSearchPane(onChange)],
     ["提示词", buildPromptPane],
     ["发送", buildSendPane],
   ];
@@ -402,4 +456,247 @@ function buildProviderPane(onChange: () => void): HTMLElement {
   pane.appendChild(grid);
 
   return pane;
+}
+
+function buildSearchPane(onChange: () => void): HTMLElement {
+  const pane = el("div", "settings-pane");
+
+  const head = el("div", "settings-head");
+  head.appendChild(el("div", "settings-title", "联网搜索"));
+  const add = el("button", "btn btn-primary", "＋ 添加供应商");
+  add.addEventListener("click", () => openSearchProviderForm(null, onChange));
+  head.appendChild(add);
+  pane.appendChild(head);
+
+  const save = async (patch: Partial<Settings>): Promise<void> => {
+    Object.assign(state.settings, patch);
+    await api.saveSettings(state.settings);
+    onChange();
+  };
+
+  pane.appendChild(
+    switchRow(
+      "启用联网搜索",
+      "把联网搜索工具提供给模型，关闭后读取网页也只走本地直取",
+      state.settings.web_search,
+      async (value) => {
+        await save({ web_search: value });
+      }
+    )
+  );
+
+  pane.appendChild(
+    settingRow(
+      "默认搜索",
+      "联网搜索使用的供应商，自动即第一个可搜索的供应商",
+      providerSelect(
+        state.searchProviders.filter(canSearch),
+        state.settings.search_provider,
+        "自动",
+        async (value) => {
+          await save({ search_provider: value });
+        }
+      )
+    )
+  );
+
+  pane.appendChild(
+    settingRow(
+      "网页解析",
+      "读取网页时改用的解析服务，本地直取不需要 Key",
+      providerSelect(
+        state.searchProviders.filter(canExtract),
+        state.settings.fetch_provider,
+        "本地直取",
+        async (value) => {
+          await save({ fetch_provider: value });
+        }
+      )
+    )
+  );
+
+  const grid = el("div", "provider-grid");
+  if (state.searchProviders.length === 0) {
+    grid.appendChild(el("div", "empty-hint", "还没有配置搜索供应商"));
+  }
+  const picked = defaultSearchId();
+  state.searchProviders.forEach((p) => {
+    const card = el("div", "provider-card");
+    const top = el("div", "provider-top");
+    top.appendChild(el("div", "provider-name", p.name));
+    const actions = el("div", "provider-actions");
+    const edit = el("button", "icon-btn", "✎");
+    edit.title = "修改";
+    edit.addEventListener("click", () => openSearchProviderForm(p, onChange));
+    actions.appendChild(edit);
+    const del = el("button", "icon-btn", "×");
+    del.title = "删除";
+    del.addEventListener("click", async () => {
+      await api.deleteSearchProvider(p.id);
+      await reloadSearchProviders();
+      onChange();
+    });
+    actions.appendChild(del);
+    top.appendChild(actions);
+    card.appendChild(top);
+    const spec = searchSpec(p.protocol);
+    card.appendChild(el("div", "provider-model", spec ? spec.name : p.protocol));
+    card.appendChild(
+      el("div", "provider-meta", p.base_url || spec?.base_url || "未填接口地址")
+    );
+    const roles: string[] = [];
+    if (canSearch(p)) {
+      roles.push(p.id === picked ? "默认搜索" : "可搜索");
+    }
+    if (canExtract(p)) {
+      roles.push(p.id === state.settings.fetch_provider ? "默认解析" : "可解析");
+    }
+    card.appendChild(el("div", "provider-meta", roles.join(" · ") || "能力未知"));
+    grid.appendChild(card);
+  });
+  pane.appendChild(grid);
+
+  return pane;
+}
+
+function openSearchProviderForm(
+  existing: SearchProvider | null,
+  onDone: () => void
+): void {
+  const body = el("div", "form");
+
+  const presetRow = el("div", "preset-grid");
+  const fields = el("div", "form");
+  body.appendChild(el("div", "form-title", "预设"));
+  body.appendChild(presetRow);
+  body.appendChild(el("div", "form-title", "配置"));
+  body.appendChild(fields);
+
+  const nameInput = el("input", "input");
+  const protocolSelect = el("select", "input");
+  // 协议下拉按预设去重
+  state.searchPresets.forEach((p) => {
+    if (!p.protocol) return;
+    const seen = Array.from(protocolSelect.options).some(
+      (o) => o.value === p.protocol
+    );
+    if (!seen) protocolSelect.appendChild(option(p.name, p.protocol));
+  });
+  const baseInput = el("input", "input");
+  const keyInput = el("input", "input");
+  keyInput.type = "password";
+  const keyBtn = el("button", "btn", "申请 Key");
+  const levelSelect = el("select", "input");
+
+  let currentPreset = "";
+
+  fields.appendChild(field("名称", nameInput));
+  fields.appendChild(field("协议", protocolSelect));
+  fields.appendChild(field("接口地址", baseInput));
+  fields.appendChild(field("API Key", keyInput));
+  fields.appendChild(keyBtn);
+  const levelField = field("搜索深度", levelSelect);
+  fields.appendChild(levelField);
+
+  // 地址与 Key 提示跟着协议走
+  const applyProtocol = (id: string): void => {
+    const spec = searchSpec(id);
+    baseInput.placeholder = spec?.base_url || "https://api.example.com";
+    keyInput.placeholder = spec?.key_optional ? "API Key 可留空" : "API Key";
+    keyBtn.hidden = !spec?.key_url;
+    const levels = spec?.levels ?? [];
+    const prev = levelSelect.value;
+    levelSelect.replaceChildren();
+    levels.forEach((lv) => {
+      levelSelect.appendChild(option(SEARCH_LEVEL_LABEL[lv] ?? lv, lv));
+    });
+    levelSelect.value = levels.includes(prev)
+      ? prev
+      : levels.includes("standard")
+        ? "standard"
+        : (levels[levels.length - 1] ?? "");
+    levelField.style.display = levels.length > 0 ? "" : "none";
+  };
+
+  const fillPreset = (id: string): void => {
+    currentPreset = id;
+    presetRow.querySelectorAll(".preset-card").forEach((c) => {
+      c.classList.toggle("is-active", (c as HTMLElement).dataset.id === id);
+    });
+    const preset = state.searchPresets.find((p) => p.id === id);
+    if (!preset) return;
+    nameInput.value = id === "custom" ? "" : preset.name;
+    if (preset.protocol) protocolSelect.value = preset.protocol;
+    baseInput.value = "";
+    applyProtocol(protocolSelect.value);
+  };
+
+  state.searchPresets.forEach((p) => {
+    const card = el("button", "preset-card", p.name);
+    card.dataset.id = p.id;
+    card.addEventListener("click", () => fillPreset(p.id));
+    presetRow.appendChild(card);
+  });
+
+  if (existing) {
+    currentPreset = existing.preset;
+    nameInput.value = existing.name;
+    protocolSelect.value = existing.protocol;
+    baseInput.value = existing.base_url;
+    keyInput.value = existing.api_key;
+    applyProtocol(existing.protocol);
+    levelSelect.value = existing.level;
+    presetRow.querySelectorAll(".preset-card").forEach((c) => {
+      c.classList.toggle(
+        "is-active",
+        (c as HTMLElement).dataset.id === existing.preset
+      );
+    });
+  } else if (state.searchPresets.length > 0) {
+    fillPreset(state.searchPresets[0].id);
+  }
+
+  protocolSelect.addEventListener("change", () => {
+    currentPreset = "";
+    presetRow
+      .querySelectorAll(".preset-card")
+      .forEach((c) => c.classList.remove("is-active"));
+    applyProtocol(protocolSelect.value);
+  });
+  keyBtn.addEventListener("click", () => {
+    const spec = searchSpec(protocolSelect.value);
+    if (spec?.key_url) void api.openUrl(spec.key_url);
+  });
+
+  openModal(existing ? "修改搜索供应商" : "添加搜索供应商", body, [
+    { label: "取消", onClick: (close) => close() },
+    {
+      label: "保存",
+      primary: true,
+      onClick: async (close) => {
+        const provider: SearchProvider = {
+          id: existing ? existing.id : "",
+          name: nameInput.value.trim() || "未命名",
+          protocol: protocolSelect.value,
+          base_url: baseInput.value.trim(),
+          api_key: keyInput.value.trim(),
+          level: levelSelect.value || "standard",
+          preset: currentPreset,
+        };
+        if (existing) {
+          await api.updateSearchProvider(provider);
+        } else {
+          const added = await api.addSearchProvider(provider);
+          // 首个可搜索的供应商顺带设为默认
+          if (!state.settings.search_provider && canSearch(added)) {
+            state.settings.search_provider = added.id;
+            await api.saveSettings(state.settings);
+          }
+        }
+        await reloadSearchProviders();
+        close();
+        onDone();
+      },
+    },
+  ]);
 }

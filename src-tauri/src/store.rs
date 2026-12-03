@@ -18,6 +18,16 @@ pub struct Settings {
     pub strip_thinking: bool,
     #[serde(default = "default_true")]
     pub strip_duplicate_tool_results: bool,
+    #[serde(default = "default_true")]
+    pub web_search: bool,
+    // 默认搜索供应商
+    // 空即未配置
+    #[serde(default)]
+    pub search_provider: String,
+    // 默认网页解析供应商
+    // 空即本地直取
+    #[serde(default)]
+    pub fetch_provider: String,
 }
 
 fn default_theme() -> String {
@@ -60,8 +70,37 @@ impl Default for Settings {
             subagent_prompt: default_subagent_prompt(),
             strip_thinking: default_strip(),
             strip_duplicate_tool_results: default_true(),
+            web_search: default_true(),
+            search_provider: String::new(),
+            fetch_provider: String::new(),
         }
     }
+}
+
+// 联网搜索供应商
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchProvider {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    // 接口协议
+    #[serde(default)]
+    pub protocol: String,
+    // 留空走协议默认端点
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
+    pub api_key: String,
+    // 搜索深度
+    #[serde(default = "default_level")]
+    pub level: String,
+    #[serde(default)]
+    pub preset: String,
+}
+
+fn default_level() -> String {
+    "standard".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -175,6 +214,9 @@ pub struct Part {
     pub tool_args: String,
     #[serde(default)]
     pub children: Vec<Part>,
+    // 只给界面的结构化信息
+    #[serde(default)]
+    pub meta: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -257,6 +299,8 @@ pub struct Database {
     pub messages: Vec<Message>,
     #[serde(default)]
     pub changes: Vec<FileChange>,
+    #[serde(default)]
+    pub search_providers: Vec<SearchProvider>,
 }
 
 impl Default for Database {
@@ -273,6 +317,7 @@ impl Default for Database {
             sessions: Vec::new(),
             messages: Vec::new(),
             changes: Vec::new(),
+            search_providers: Vec::new(),
         }
     }
 }
@@ -411,6 +456,16 @@ fn parse_lenient(text: &str) -> Option<Database> {
             .collect();
         if !parsed.is_empty() {
             db.changes = parsed;
+        }
+    }
+
+    if let Some(list) = value.get("search_providers").and_then(|v| v.as_array()) {
+        let parsed: Vec<SearchProvider> = list
+            .iter()
+            .filter_map(|item| serde_json::from_value(item.clone()).ok())
+            .collect();
+        if !parsed.is_empty() {
+            db.search_providers = parsed;
         }
     }
 

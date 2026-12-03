@@ -152,12 +152,14 @@ async function boot(): Promise<void> {
   state.projects = snap.projects;
   state.sessions = snap.sessions;
   state.providers = snap.providers;
+  state.searchProviders = snap.search_providers;
   state.messages = snap.messages;
   state.settings = snap.settings;
   state.theme = snap.settings.theme === "light" ? "light" : "dark";
   document.documentElement.dataset.theme = state.theme;
 
   state.presets = await api.listPresets();
+  state.searchPresets = await api.listSearchPresets();
 
   const last = recallSelection();
   const rememberedProject =

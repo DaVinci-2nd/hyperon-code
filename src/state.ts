@@ -4,6 +4,8 @@ import type {
   Preset,
   Project,
   Provider,
+  SearchPreset,
+  SearchProvider,
   Session,
   Settings,
   Theme,
@@ -19,6 +21,8 @@ export const state = {
   sessions: [] as Session[],
   providers: [] as Provider[],
   presets: [] as Preset[],
+  searchProviders: [] as SearchProvider[],
+  searchPresets: [] as SearchPreset[],
   messages: [] as Message[],
 
   settings: {
@@ -27,6 +31,9 @@ export const state = {
     subagent_prompt: "",
     strip_thinking: true,
     strip_duplicate_tool_results: true,
+    web_search: true,
+    search_provider: "",
+    fetch_provider: "",
   } as Settings,
 
   currentProjectId: null as string | null,
@@ -47,6 +54,11 @@ export function currentSession(): Session | null {
 
 export function currentProvider(): Provider | null {
   return state.providers.find((p) => p.id === state.currentProviderId) ?? null;
+}
+
+// 协议决定了能力与端点
+export function searchSpec(protocol: string): SearchPreset | null {
+  return state.searchPresets.find((p) => p.protocol === protocol) ?? null;
 }
 
 export function sessionsOf(projectId: string): Session[] {

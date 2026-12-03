@@ -19,6 +19,7 @@ async function reload(): Promise<void> {
   state.projects = snap.projects;
   state.sessions = snap.sessions;
   state.providers = snap.providers;
+  state.searchProviders = snap.search_providers;
 }
 
 function projectForm(initialName: string, initialDirs: string[]): {

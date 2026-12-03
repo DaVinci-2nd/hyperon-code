@@ -510,6 +510,7 @@ export function buildComposer(onDone: () => void): HTMLElement {
             if (index !== undefined && part) {
               part.summary = event.summary;
               part.detail = event.detail;
+              part.meta = event.meta;
               part.ok = event.ok;
               part.running = false;
               schedule(index);
@@ -520,6 +521,7 @@ export function buildComposer(onDone: () => void): HTMLElement {
                 text: "",
                 summary: event.summary,
                 detail: event.detail,
+                meta: event.meta,
                 ok: event.ok,
               });
               current = null;

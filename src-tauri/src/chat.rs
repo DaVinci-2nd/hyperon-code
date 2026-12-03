@@ -3,6 +3,7 @@ use crate::presets;
 use crate::store::{Attachment, Part, Provider};
 use crate::subagent;
 use crate::tools::{self, FileChangeInfo};
+use crate::web::WebCtx;
 use futures_util::{future::join_all, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -67,6 +68,7 @@ pub enum StreamEvent {
         id: String,
         summary: String,
         detail: String,
+        meta: String,
         tool: String,
         ok: bool,
     },
@@ -219,6 +221,7 @@ pub struct Ctx {
     pub cancel: Arc<AtomicBool>,
     pub readonly: bool,
     pub subagent_prompt: String,
+    pub web: WebCtx,
 }
 
 pub async fn stream(
@@ -270,6 +273,7 @@ pub async fn stream(
                     tool_name: String::new(),
                     tool_args: String::new(),
                     children: Vec::new(),
+                    meta: String::new(),
                 });
                 sink(StreamEvent::Error { message: err });
                 return Ok(total);
@@ -333,8 +337,8 @@ pub async fn stream(
 
             let blocked = ctx.readonly && !tools::is_readonly(&call.name);
             let mut produced: Option<FileChangeInfo> = None;
-            let (result, ok) = if blocked {
-                ("error: 只读环境".to_string(), false)
+            let (result, meta, ok) = if blocked {
+                ("error: 只读环境".to_string(), String::new(), false)
             } else if approved {
                 sink(StreamEvent::ToolStart {
                     id: call.id.clone(),
@@ -358,21 +362,22 @@ pub async fn stream(
                     })
                     .await
                     .unwrap_or_else(|error| format!("error: {error}"));
-                    (text, true)
+                    (text, String::new(), true)
                 } else {
                     let args = call.args.clone();
                     let root = ctx.root.clone();
                     let name = call.name.clone();
+                    let web = ctx.web.clone();
                     let output = tokio::task::spawn_blocking(move || {
-                        tools::execute_tracked(&name, &args, root.as_deref())
+                        tools::execute_tracked(&name, &args, root.as_deref(), &web)
                     })
                     .await
-                    .unwrap_or_else(|error| (format!("error: {error}"), None));
-                    produced = output.1;
-                    (output.0, true)
+                    .unwrap_or_else(|error| tools::Executed::plain(format!("error: {error}")));
+                    produced = output.change;
+                    (output.text, output.meta, true)
                 }
             } else {
-                ("user denied".to_string(), false)
+                ("user denied".to_string(), String::new(), false)
             };
             if let Some(info) = produced {
                 total.changes.push(info);
@@ -388,12 +393,14 @@ pub async fn stream(
                 tool_name: call.name.clone(),
                 tool_args: serde_json::to_string(&call.args).unwrap_or_default(),
                 children: Vec::new(),
+                meta: meta.clone(),
             });
 
             sink(StreamEvent::ToolEnd {
                 id: call.id.clone(),
                 summary: preview.summary.clone(),
                 detail: result.clone(),
+                meta,
                 tool: call.name.clone(),
                 ok,
             });
@@ -462,12 +469,14 @@ async fn run_agent_batch(
             tool_name: call.name.clone(),
             tool_args: serde_json::to_string(&call.args).unwrap_or_default(),
             children: outcome.parts,
+            meta: String::new(),
         });
 
         sink(StreamEvent::ToolEnd {
             id: call.id.clone(),
             summary: preview.summary,
             detail: result.clone(),
+            meta: String::new(),
             tool: call.name.clone(),
             ok: outcome.ok,
         });
@@ -488,6 +497,9 @@ async fn run_round(
     acc: &mut Acc,
     ctx: &Ctx,
 ) -> Result<Vec<ToolCall>, String> {
+    // 子代理没有审批环节
+    // 不开放联网搜索
+    let with_search = !ctx.readonly && ctx.web.search.is_some();
     match provider.protocol.as_str() {
         "anthropic" => {
             stream_anthropic(
@@ -498,6 +510,7 @@ async fn run_round(
                 acc,
                 &ctx.cancel,
                 ctx.readonly,
+                with_search,
             )
             .await
         }
@@ -510,6 +523,7 @@ async fn run_round(
                 acc,
                 &ctx.cancel,
                 ctx.readonly,
+                with_search,
             )
             .await
         }
@@ -522,6 +536,7 @@ async fn run_round(
                 acc,
                 &ctx.cancel,
                 ctx.readonly,
+                with_search,
             )
             .await
         }
@@ -611,6 +626,7 @@ fn emit_delta(sink: &EventSink, acc: &mut Acc, text: &str) {
             tool_name: String::new(),
             tool_args: String::new(),
             children: Vec::new(),
+            meta: String::new(),
         });
     }
     let now = Instant::now();
@@ -655,6 +671,7 @@ fn emit_reasoning(sink: &EventSink, acc: &mut Acc, text: &str) {
             tool_name: String::new(),
             tool_args: String::new(),
             children: Vec::new(),
+            meta: String::new(),
         });
     }
     let now = Instant::now();
@@ -868,6 +885,7 @@ fn build_openai_body(
     messages: &[ChatMessage],
     system_prompt: &str,
     readonly: bool,
+    with_search: bool,
 ) -> Value {
     let host = provider.base_url.to_lowercase();
     let is_deepseek = host.contains("deepseek");
@@ -903,7 +921,7 @@ fn build_openai_body(
         "messages": list,
         "stream": true,
         "stream_options": { "include_usage": true },
-        "tools": tools::openai_tools(readonly),
+        "tools": tools::openai_tools(readonly, with_search),
     });
 
     if presets::is_thinking_on(&provider.thinking) {
@@ -960,8 +978,9 @@ async fn stream_openai(
     acc: &mut Acc,
     cancel: &Arc<AtomicBool>,
     readonly: bool,
+    with_search: bool,
 ) -> Result<Vec<ToolCall>, String> {
-    let body = build_openai_body(provider, messages, system_prompt, readonly);
+    let body = build_openai_body(provider, messages, system_prompt, readonly, with_search);
     let url = format!("{}/chat/completions", provider.base_url.trim_end_matches('/'));
     let client = reqwest::Client::new();
     let resp = client
@@ -1122,6 +1141,7 @@ fn tap_kind(tool: &str) -> &'static str {
         "edit" => "edit",
         "bash" => "bash",
         "fetch" => "fetch",
+        "websearch" => "search",
         "agent" => "agent",
         _ => "read",
     }
@@ -1145,7 +1165,11 @@ fn tap_preview(state: &TapState, raw: &str) -> (String, String) {
         }
         "fetch" => {
             let url = fields.get("url").map(String::as_str).unwrap_or("");
-            (format!("取 {url}"), String::new())
+            (format!("读取 {url}"), String::new())
+        }
+        "search" => {
+            let query = fields.get("query").map(String::as_str).unwrap_or("");
+            (format!("搜索 {query}"), String::new())
         }
         "agent" => {
             let prompt = fields.get("prompt").map(String::as_str).unwrap_or("");
@@ -1313,6 +1337,7 @@ fn build_anthropic_body(
     messages: &[ChatMessage],
     system_prompt: &str,
     readonly: bool,
+    with_search: bool,
 ) -> Value {
     let mut list: Vec<Value> = messages.iter().map(anthropic_message).collect();
 
@@ -1337,7 +1362,7 @@ fn build_anthropic_body(
         "stream": true,
     });
 
-    let mut tool_list = tools::anthropic_tools(readonly);
+    let mut tool_list = tools::anthropic_tools(readonly, with_search);
     if let Some(arr) = tool_list.as_array_mut() {
         if let Some(last) = arr.last_mut() {
             last["cache_control"] = json!({ "type": "ephemeral" });
@@ -1446,8 +1471,9 @@ async fn stream_anthropic(
     acc: &mut Acc,
     cancel: &Arc<AtomicBool>,
     readonly: bool,
+    with_search: bool,
 ) -> Result<Vec<ToolCall>, String> {
-    let body = build_anthropic_body(provider, messages, system_prompt, readonly);
+    let body = build_anthropic_body(provider, messages, system_prompt, readonly, with_search);
     let url = format!("{}/messages", provider.base_url.trim_end_matches('/'));
     let client = reqwest::Client::new();
     let resp = client
@@ -1588,10 +1614,12 @@ fn build_gemini_body(
     system_prompt: &str,
     provider: &Provider,
     readonly: bool,
+    with_search: bool,
 ) -> Value {
     let contents: Vec<Value> = messages.iter().map(gemini_content).collect();
 
-    let mut body = json!({ "contents": contents, "tools": tools::gemini_tools(readonly) });
+    let list = tools::gemini_tools(readonly, with_search);
+    let mut body = json!({ "contents": contents, "tools": list });
 
     let mut gen = json!({});
     if let Some(level) = presets::gemini_level(&provider.model, &provider.thinking) {
@@ -1673,8 +1701,9 @@ async fn stream_gemini(
     acc: &mut Acc,
     cancel: &Arc<AtomicBool>,
     readonly: bool,
+    with_search: bool,
 ) -> Result<Vec<ToolCall>, String> {
-    let body = build_gemini_body(messages, system_prompt, provider, readonly);
+    let body = build_gemini_body(messages, system_prompt, provider, readonly, with_search);
     let url = format!(
         "{}/models/{}:streamGenerateContent?alt=sse&key={}",
         provider.base_url.trim_end_matches('/'),

@@ -10,6 +10,8 @@ import type {
   Provider,
   RollbackPlan,
   RollbackReport,
+  SearchPreset,
+  SearchProvider,
   SendResult,
   Session,
   SessionTools,
@@ -44,6 +46,28 @@ export function updateProvider(provider: Provider): Promise<void> {
 
 export function deleteProvider(id: string): Promise<void> {
   return invoke("delete_provider", { id });
+}
+
+export function listSearchPresets(): Promise<SearchPreset[]> {
+  return invoke<SearchPreset[]>("list_search_presets");
+}
+
+export function addSearchProvider(
+  provider: SearchProvider
+): Promise<SearchProvider> {
+  return invoke<SearchProvider>("add_search_provider", { provider });
+}
+
+export function updateSearchProvider(provider: SearchProvider): Promise<void> {
+  return invoke("update_search_provider", { provider });
+}
+
+export function deleteSearchProvider(id: string): Promise<void> {
+  return invoke("delete_search_provider", { id });
+}
+
+export function openUrl(url: string): Promise<void> {
+  return invoke("open_url", { url });
 }
 
 export function createProject(name: string, dirs: string[]): Promise<Project> {
