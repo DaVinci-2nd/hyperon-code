@@ -1,9 +1,12 @@
 mod approval;
 mod chat;
 mod html;
+mod mode;
 mod presets;
 mod rollback;
+mod sandbox;
 mod search;
+mod shell;
 mod store;
 mod subagent;
 mod tools;
@@ -16,6 +19,7 @@ use serde::Serialize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
+use sandbox::Sandbox;
 use store::{Attachment, Database, Message, Part, Project, Provider, SearchProvider, Session, SessionTools, Settings, BUILTIN_PROJECT_ID};
 use tauri::ipc::Channel;
 use tauri::{AppHandle, State};
@@ -262,6 +266,7 @@ fn create_session(app: AppHandle, project_id: String) -> Result<Session, String>
         last_prompt_tokens: 0,
         last_cached_tokens: 0,
         tools: SessionTools::default(),
+        mode: "work".to_string(),
     };
     db.sessions.push(session.clone());
     store::save(&app, &db);
@@ -379,6 +384,22 @@ fn update_session_tools(app: AppHandle, id: String, tools: SessionTools) -> Resu
 }
 
 #[tauri::command]
+fn update_session_mode(app: AppHandle, id: String, mode: String) -> Result<(), String> {
+    if !mode::is_valid(&mode) {
+        return Err("模式不存在".to_string());
+    }
+    let mut db = store::load(&app);
+    let s = db
+        .sessions
+        .iter_mut()
+        .find(|s| s.id == id)
+        .ok_or_else(|| "会话不存在".to_string())?;
+    s.mode = mode;
+    store::save(&app, &db);
+    Ok(())
+}
+
+#[tauri::command]
 fn rollback_preview(
     app: AppHandle,
     session_id: String,
@@ -406,6 +427,52 @@ fn rollback_apply(
     let report = rollback::apply(&mut db, &session_id, &message_id)?;
     store::save(&app, &db);
     Ok(report)
+}
+
+// 提示词拼接
+fn join_prompt(base: &str, extra: &str) -> String {
+    let extra = extra.trim();
+    if extra.is_empty() {
+        return base.to_string();
+    }
+    if base.is_empty() {
+        return extra.to_string();
+    }
+    format!("{base}\n\n{extra}")
+}
+
+// 会话模式
+fn session_mode(db: &Database, session_id: &str) -> String {
+    db.sessions
+        .iter()
+        .find(|s| s.id == session_id)
+        .map(|s| s.mode.clone())
+        .filter(|m| mode::is_valid(m))
+        .unwrap_or_else(|| mode::WORK.to_string())
+}
+
+// 沙箱根
+fn session_sandbox(db: &Database, session_id: &str, policy: &mode::Policy) -> Option<Sandbox> {
+    if !policy.sandbox {
+        return None;
+    }
+    let dirs: Vec<String> = db
+        .sessions
+        .iter()
+        .find(|s| s.id == session_id)
+        .and_then(|s| db.projects.iter().find(|p| p.id == s.project_id))
+        .map(|p| p.dirs.clone())
+        .unwrap_or_default();
+    Some(Sandbox::new(&dirs))
+}
+
+// 模式提示词
+fn mode_prompt(db: &Database, agent_mode: &str) -> String {
+    match agent_mode {
+        "readonly" => db.settings.readonly_prompt.clone(),
+        "strict" => db.settings.strict_prompt.clone(),
+        _ => db.settings.work_prompt.clone(),
+    }
 }
 
 // 按设置挑出默认供应商
@@ -754,6 +821,9 @@ fn estimate_context(
     strip_thinking: bool,
 ) -> Result<(u64, u64, Option<(u64, u64)>), String> {
     let db = store::load(&app);
+    let agent_mode = session_mode(&db, &session_id);
+    let policy = mode::Policy::for_mode(&agent_mode);
+    let system_prompt = join_prompt(&system_prompt, &mode_prompt(&db, &agent_mode));
     let mut total = estimate_tokens(&system_prompt);
 
     let protocol = db
@@ -763,11 +833,11 @@ fn estimate_context(
         .or_else(|| db.providers.first())
         .map(|p| p.protocol.clone())
         .unwrap_or_else(|| "openai".to_string());
-    let with_search = web_ctx(&db).search.is_some();
+    let with_search = policy.search && web_ctx(&db).search.is_some();
     let tools_json = match protocol.as_str() {
-        "anthropic" => tools::anthropic_tools(false, with_search),
-        "gemini" => tools::gemini_tools(false, with_search),
-        _ => tools::openai_tools(false, with_search),
+        "anthropic" => tools::anthropic_tools(&policy, with_search),
+        "gemini" => tools::gemini_tools(&policy, with_search),
+        _ => tools::openai_tools(&policy, with_search),
     };
     total += estimate_tokens(&tools_json.to_string());
 
@@ -828,7 +898,7 @@ async fn send_message(
     let started = Instant::now();
     let assistant_id = store::new_id();
     let user_id = store::new_id();
-    let (provider, mut history, root, system_prompt, subagent_prompt, inline_ids, model, inject, web) = {
+    let (provider, mut history, root, system_prompt, subagent_prompt, inline_ids, model, inject, web, policy, sandbox) = {
         let mut db = store::load(&app);
         if !db.sessions.iter().any(|s| s.id == session_id) {
             return Err("会话不存在".to_string());
@@ -899,6 +969,10 @@ async fn send_message(
             .map(|s| s.tools.prompt_inject.clone())
             .unwrap_or_default();
         let web = web_ctx(&db);
+        let agent_mode = session_mode(&db, &session_id);
+        let policy = mode::Policy::for_mode(&agent_mode);
+        let sandbox = session_sandbox(&db, &session_id, &policy);
+        let system_prompt = join_prompt(&db.settings.system_prompt, &mode_prompt(&db, &agent_mode));
         db.messages.push(Message {
             id: assistant_id.clone(),
             session_id: session_id.clone(),
@@ -918,12 +992,14 @@ async fn send_message(
             provider,
             history,
             root,
-            db.settings.system_prompt.clone(),
+            system_prompt,
             db.settings.subagent_prompt.clone(),
             inline_ids,
             model,
             inject,
             web,
+            policy,
+            sandbox,
         )
     };
 
@@ -950,9 +1026,10 @@ async fn send_message(
 
     let ctx = chat::Ctx {
         root,
+        sandbox,
         pending: state.pending.clone(),
         cancel: state.cancel.clone(),
-        readonly: false,
+        policy,
         subagent_prompt,
         web,
     };
@@ -1064,6 +1141,7 @@ pub fn run() {
             get_changes,
             get_change_diff,
             update_session_tools,
+            update_session_mode,
             save_upload,
             read_attachment,
             rollback_preview,

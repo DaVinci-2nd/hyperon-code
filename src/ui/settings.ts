@@ -282,6 +282,21 @@ function buildPromptPane(): HTMLElement {
   area.value = state.settings.system_prompt;
   pane.appendChild(area);
 
+  pane.appendChild(el("div", "prompt-label", "只读模式提示词"));
+  const readonlyArea = el("textarea", "prompt-area short");
+  readonlyArea.value = state.settings.readonly_prompt;
+  pane.appendChild(readonlyArea);
+
+  pane.appendChild(el("div", "prompt-label", "工作模式提示词"));
+  const workArea = el("textarea", "prompt-area short");
+  workArea.value = state.settings.work_prompt;
+  pane.appendChild(workArea);
+
+  pane.appendChild(el("div", "prompt-label", "严格模式提示词"));
+  const strictArea = el("textarea", "prompt-area short");
+  strictArea.value = state.settings.strict_prompt;
+  pane.appendChild(strictArea);
+
   pane.appendChild(el("div", "prompt-label", "子代理系统提示词"));
   const subArea = el("textarea", "prompt-area short");
   subArea.value = state.settings.subagent_prompt;
@@ -291,6 +306,9 @@ function buildPromptPane(): HTMLElement {
   const save = el("button", "btn btn-primary", "保存");
   save.addEventListener("click", async () => {
     state.settings.system_prompt = area.value;
+    state.settings.readonly_prompt = readonlyArea.value;
+    state.settings.work_prompt = workArea.value;
+    state.settings.strict_prompt = strictArea.value;
     state.settings.subagent_prompt = subArea.value;
     await api.saveSettings(state.settings);
     save.textContent = "已保存";

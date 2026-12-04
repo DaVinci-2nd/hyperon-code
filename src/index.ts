@@ -2,7 +2,7 @@ import "./styles.css";
 import * as api from "./api";
 import { state, recallSelection, rememberSelection, recallComposer } from "./state";
 import { bindFollow, buildMessages, mountJumpButton, resetFollow } from "./ui/chat";
-import { buildComposer, refreshUsageDisplay } from "./ui/composer";
+import { buildComposer, refreshModeSelect, refreshUsageDisplay } from "./ui/composer";
 import { el } from "./ui/dom";
 import { buildJumpbar, refreshJumpbar } from "./ui/jumpbar";
 import { buildRightPanel, refreshRightPanel } from "./ui/rightpanel";
@@ -99,7 +99,10 @@ function renderMessages(): void {
   } else if (prevScroll > 0) {
     next.scrollTop = prevScroll;
   }
-  if (switched) refreshUsageDisplay();
+  if (switched) {
+    refreshUsageDisplay();
+    refreshModeSelect();
+  }
   requestAnimationFrame(bindFollow);
 }
 

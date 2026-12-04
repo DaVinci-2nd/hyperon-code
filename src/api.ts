@@ -1,5 +1,6 @@
 import { invoke, Channel } from "@tauri-apps/api/core";
 import type {
+  AgentMode,
   Attachment,
   ChangeDiff,
   ChangeSummary,
@@ -189,4 +190,8 @@ export function sendMessage(
 
 export function cancelMessage(): Promise<void> {
   return invoke<void>("cancel_message");
+}
+
+export function updateSessionMode(id: string, mode: AgentMode): Promise<void> {
+  return invoke("update_session_mode", { id, mode });
 }

@@ -1,5 +1,7 @@
 use crate::approval::Pending;
 use crate::chat::{self, ChatMessage, Ctx, EventSink, StreamEvent};
+use crate::mode::Policy;
+use crate::sandbox::Sandbox;
 use crate::store::{Part, Provider};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
@@ -16,6 +18,7 @@ pub async fn run(
     system_prompt: &str,
     id: &str,
     root: Option<String>,
+    sandbox: Option<Sandbox>,
     pending: Arc<Pending>,
     cancel: Arc<AtomicBool>,
     sink: &EventSink,
@@ -55,9 +58,10 @@ pub async fn run(
 
     let ctx = Ctx {
         root,
+        sandbox: sandbox.clone(),
         pending,
         cancel,
-        readonly: true,
+        policy: Policy::subagent(sandbox.is_some()),
         subagent_prompt: String::new(),
         web: crate::web::WebCtx::default(),
     };

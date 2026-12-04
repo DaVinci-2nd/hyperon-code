@@ -1,4 +1,5 @@
 import type {
+  AgentMode,
   MainTab,
   Message,
   Preset,
@@ -34,6 +35,9 @@ export const state = {
     web_search: true,
     search_provider: "",
     fetch_provider: "",
+    readonly_prompt: "",
+    work_prompt: "",
+    strict_prompt: "",
   } as Settings,
 
   currentProjectId: null as string | null,
@@ -54,6 +58,20 @@ export function currentSession(): Session | null {
 
 export function currentProvider(): Provider | null {
   return state.providers.find((p) => p.id === state.currentProviderId) ?? null;
+}
+
+export const MODES: AgentMode[] = ["readonly", "work", "strict"];
+
+export const MODE_LABEL: Record<AgentMode, string> = {
+  readonly: "模式：只读",
+  work: "模式：工作",
+  strict: "模式：严格",
+};
+
+// 会话模式
+export function sessionMode(): AgentMode {
+  const mode = currentSession()?.mode;
+  return mode && MODES.includes(mode) ? mode : "work";
 }
 
 // 协议决定了能力与端点

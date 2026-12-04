@@ -14,6 +14,12 @@ pub struct Settings {
     pub system_prompt: String,
     #[serde(default = "default_subagent_prompt")]
     pub subagent_prompt: String,
+    #[serde(default = "default_readonly_prompt")]
+    pub readonly_prompt: String,
+    #[serde(default = "default_work_prompt")]
+    pub work_prompt: String,
+    #[serde(default = "default_strict_prompt")]
+    pub strict_prompt: String,
     #[serde(default = "default_strip")]
     pub strip_thinking: bool,
     #[serde(default = "default_true")]
@@ -62,12 +68,31 @@ fn default_subagent_prompt() -> String {
     DEFAULT_SUBAGENT_PROMPT.to_string()
 }
 
+pub const DEFAULT_READONLY_PROMPT: &str = "只读模式 仅查阅 禁增删改 命令只读";
+pub const DEFAULT_WORK_PROMPT: &str = "工作模式 全工具 改动先审批";
+pub const DEFAULT_STRICT_PROMPT: &str = "严格模式 限工作目录 调用附理由 全部审查";
+
+fn default_readonly_prompt() -> String {
+    DEFAULT_READONLY_PROMPT.to_string()
+}
+
+fn default_work_prompt() -> String {
+    DEFAULT_WORK_PROMPT.to_string()
+}
+
+fn default_strict_prompt() -> String {
+    DEFAULT_STRICT_PROMPT.to_string()
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
             theme: default_theme(),
             system_prompt: default_prompt(),
             subagent_prompt: default_subagent_prompt(),
+            readonly_prompt: default_readonly_prompt(),
+            work_prompt: default_work_prompt(),
+            strict_prompt: default_strict_prompt(),
             strip_thinking: default_strip(),
             strip_duplicate_tool_results: default_true(),
             web_search: default_true(),
@@ -154,6 +179,13 @@ pub struct Session {
     // 工具配置跟随会话保存
     #[serde(default)]
     pub tools: SessionTools,
+    // 会话模式
+    #[serde(default = "default_mode")]
+    pub mode: String,
+}
+
+fn default_mode() -> String {
+    "work".to_string()
 }
 
 // 提示词注入工具的配置
@@ -217,6 +249,9 @@ pub struct Part {
     // 只给界面的结构化信息
     #[serde(default)]
     pub meta: String,
+    // 调用理由
+    #[serde(default)]
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -489,6 +524,15 @@ pub fn load(app: &AppHandle) -> Database {
     }
     if db.settings.subagent_prompt.is_empty() {
         db.settings.subagent_prompt = DEFAULT_SUBAGENT_PROMPT.to_string();
+    }
+    if db.settings.readonly_prompt.is_empty() {
+        db.settings.readonly_prompt = DEFAULT_READONLY_PROMPT.to_string();
+    }
+    if db.settings.work_prompt.is_empty() {
+        db.settings.work_prompt = DEFAULT_WORK_PROMPT.to_string();
+    }
+    if db.settings.strict_prompt.is_empty() {
+        db.settings.strict_prompt = DEFAULT_STRICT_PROMPT.to_string();
     }
     if !db.projects.iter().any(|p| p.id == BUILTIN_PROJECT_ID) {
         db.projects.insert(

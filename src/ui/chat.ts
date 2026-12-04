@@ -132,8 +132,15 @@ function subagentHead(part: Part): string {
   return `${mark} ${part.summary || "子代理"}`;
 }
 
+// 调用理由置顶
+function prependReason(body: HTMLElement, part: Part): void {
+  if (!part.reason) return;
+  body.prepend(el("div", "tool-reason", `理由 ${part.reason}`));
+}
+
 function fillSubagentFlow(flow: HTMLElement, part: Part): void {
   flow.replaceChildren();
+  prependReason(flow, part);
   const children = part.children ?? [];
   children.forEach((child) => {
     if (child.kind === "think") {
@@ -212,6 +219,7 @@ function fmtChars(n: number): string {
 // 搜索结果列成可点的来源
 function searchPart(part: Part): HTMLElement {
   const body = el("div", "search-list");
+  prependReason(body, part);
   const meta = partMeta(part);
   const hits = Array.isArray(meta.results) ? (meta.results as SearchHit[]) : [];
   if (part.running) {
@@ -255,6 +263,7 @@ function fetchBody(part: Part, fresh: boolean): string {
 
 function fetchPart(part: Part): HTMLElement {
   const body = el("div", "web-body");
+  prependReason(body, part);
   const meta = partMeta(part) as Partial<FetchMeta>;
   if (part.running) {
     body.appendChild(el("div", "empty-hint", "读取中…"));
@@ -299,6 +308,7 @@ function toolPart(part: Part): HTMLElement {
   if (part.tool_name === "websearch") return searchPart(part);
   if (part.tool_name === "fetch") return fetchPart(part);
   const body = el("div", "tool-body");
+  prependReason(body, part);
   const MARKER = "---diff---";
 
   if (part.running) {

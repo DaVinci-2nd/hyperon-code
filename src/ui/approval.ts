@@ -20,6 +20,7 @@ interface ApprovalView {
   title: HTMLElement;
   state: HTMLElement;
   summary: HTMLElement;
+  reason: HTMLElement;
   body: HTMLElement;
   stream: HTMLElement;
   streamText: string;
@@ -121,8 +122,11 @@ function ensurePanel(id: string, kind: string, tool: string): ApprovalView {
   head.appendChild(state);
 
   const body = el("div", "approval-body");
+  const reason = el("div", "approval-reason");
+  reason.hidden = true;
   const summary = el("div", "approval-summary");
   const stream = el("pre", "approval-stream");
+  body.appendChild(reason);
   body.appendChild(summary);
   body.appendChild(stream);
 
@@ -152,6 +156,7 @@ function ensurePanel(id: string, kind: string, tool: string): ApprovalView {
     title,
     state,
     summary,
+    reason,
     body,
     stream,
     streamText: "",
@@ -220,6 +225,8 @@ export function beginApproval(event: {
   current.label = KIND_LABEL[event.kind] ?? event.tool;
   if (!current.collapsed) current.title.textContent = current.label;
   current.state.textContent = "生成参数中…";
+  current.reason.textContent = "";
+  current.reason.hidden = true;
   current.deny.disabled = true;
   current.allow.disabled = true;
   current.stop.hidden = false;
@@ -229,10 +236,15 @@ export function streamApproval(event: {
   id: string;
   summary: string;
   append: string;
+  reason: string;
 }): void {
   const current = ensurePanel(event.id, "read", "read");
   if (current.ready || current.stopped) return;
   if (event.summary) current.summary.textContent = event.summary;
+  if (event.reason) {
+    current.reason.textContent = `理由 ${event.reason}`;
+    current.reason.hidden = false;
+  }
   if (!event.append) return;
   current.streamText += event.append;
   if (current.streamText.length > STREAM_LIMIT) {
@@ -252,12 +264,15 @@ export function openApproval(event: {
   summary: string;
   detail: string;
   kind: string;
+  reason: string;
 }): void {
   const current = ensurePanel(event.id, event.kind, event.tool);
   current.ready = true;
   current.panel.classList.remove("is-generating");
   current.label = KIND_LABEL[event.kind] ?? event.tool;
   current.summary.textContent = event.summary;
+  current.reason.textContent = event.reason ? `理由 ${event.reason}` : "";
+  current.reason.hidden = !event.reason;
   if (current.collapsed) {
     current.title.textContent = event.summary || current.label;
   } else {
@@ -274,9 +289,13 @@ export function openApproval(event: {
 
   current.state.textContent = "等待确认";
   if (event.detail) {
-    current.body.replaceChildren(current.summary, renderDiff(event.detail));
+    current.body.replaceChildren(
+      current.reason,
+      current.summary,
+      renderDiff(event.detail)
+    );
   } else {
-    current.body.replaceChildren(current.summary);
+    current.body.replaceChildren(current.reason, current.summary);
   }
   current.deny.disabled = false;
   current.allow.disabled = false;

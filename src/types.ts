@@ -1,5 +1,7 @@
 export type Role = "user" | "assistant";
 
+export type AgentMode = "readonly" | "work" | "strict";
+
 export interface Part {
   kind: string;
   text: string;
@@ -11,6 +13,7 @@ export interface Part {
   children?: Part[];
   running?: boolean;
   meta?: string;
+  reason?: string;
 }
 
 export interface Attachment {
@@ -48,6 +51,7 @@ export interface Session {
   title: string;
   created_at: number;
   tools?: SessionTools;
+  mode?: AgentMode;
 }
 
 export interface PromptInject {
@@ -145,6 +149,9 @@ export interface Settings {
   web_search: boolean;
   search_provider: string;
   fetch_provider: string;
+  readonly_prompt: string;
+  work_prompt: string;
+  strict_prompt: string;
 }
 
 export interface Snapshot {
@@ -185,7 +192,13 @@ export type StreamEvent =
   | { type: "reasoningend" }
   | { type: "textstart" }
   | { type: "approvalstart"; id: string; tool: string; kind: string }
-  | { type: "approvaldelta"; id: string; summary: string; append: string }
+  | {
+      type: "approvaldelta";
+      id: string;
+      summary: string;
+      append: string;
+      reason: string;
+    }
   | {
       type: "approval";
       id: string;
@@ -193,12 +206,14 @@ export type StreamEvent =
       summary: string;
       detail: string;
       kind: string;
+      reason: string;
     }
   | {
       type: "toolstart";
       id: string;
       tool: string;
       summary: string;
+      reason: string;
     }
   | { type: "tooldelta"; id: string; text: string }
   | {
@@ -209,6 +224,7 @@ export type StreamEvent =
       meta: string;
       tool: string;
       ok: boolean;
+      reason: string;
     }
   | {
       type: "usage";

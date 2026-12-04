@@ -1,3 +1,5 @@
+use crate::mode::Policy;
+use crate::sandbox::Sandbox;
 use crate::web::WebCtx;
 use serde_json::{json, Value};
 use std::fs;
@@ -70,12 +72,21 @@ pub const TOOLS: &[ToolSpec] = &[
     },
 ];
 
-pub fn is_readonly(tool: &str) -> bool {
-    matches!(tool, "read" | "list" | "find" | "grep" | "fetch" | "websearch")
-}
-
 pub fn needs_approval(tool: &str) -> bool {
     tool != "agent"
+}
+
+// 工具类别
+pub fn kind_of(tool: &str) -> &'static str {
+    match tool {
+        "write" => "write",
+        "edit" => "edit",
+        "bash" => "bash",
+        "fetch" => "fetch",
+        "websearch" => "search",
+        "agent" => "agent",
+        _ => "read",
+    }
 }
 
 pub fn title(text: &str) -> String {
@@ -88,22 +99,67 @@ pub fn title(text: &str) -> String {
         .collect()
 }
 
+// 模式裁剪
 // 联网搜索只在拿到供应商时提供给模型
-fn tool_specs(readonly: bool, with_search: bool) -> impl Iterator<Item = &'static ToolSpec> {
+fn tool_specs<'a>(
+    policy: &'a Policy,
+    with_search: bool,
+) -> impl Iterator<Item = &'static ToolSpec> + 'a {
     TOOLS.iter().filter(move |t| {
-        (!readonly || is_readonly(t.name)) && (t.name != "websearch" || with_search)
+        policy.visible(t.name) && (t.name != "websearch" || with_search)
     })
 }
 
-pub fn openai_tools(readonly: bool, with_search: bool) -> Value {
-    let list: Vec<Value> = tool_specs(readonly, with_search)
+// 理由参数注入
+fn with_reason(raw: &str) -> Value {
+    let mut params: Value =
+        serde_json::from_str(raw).unwrap_or(json!({"type":"object","properties":{}}));
+    let Some(obj) = params.as_object_mut() else {
+        return params;
+    };
+    if let Some(props) = obj.get_mut("properties").and_then(|v| v.as_object_mut()) {
+        props.insert(
+            "reason".to_string(),
+            json!({"type":"string","description":"调用理由 必填 一句话"}),
+        );
+    }
+    if !obj.contains_key("required") {
+        obj.insert("required".to_string(), json!([]));
+    }
+    if let Some(list) = obj.get_mut("required").and_then(|v| v.as_array_mut()) {
+        if !list.iter().any(|v| v.as_str() == Some("reason")) {
+            list.push(json!("reason"));
+        }
+    }
+    params
+}
+
+// 描述后缀
+fn describe(policy: &Policy, desc: &str) -> String {
+    if policy.reason {
+        format!("{desc} 附 reason")
+    } else {
+        desc.to_string()
+    }
+}
+
+fn parameters(policy: &Policy, raw: &str) -> Value {
+    if policy.reason {
+        with_reason(raw)
+    } else {
+        serde_json::from_str::<Value>(raw).unwrap_or(json!({"type":"object","properties":{}}))
+    }
+}
+
+pub fn openai_tools(policy: &Policy, with_search: bool) -> Value {
+    let list: Vec<Value> = tool_specs(policy, with_search)
         .map(|t| {
             json!({
                 "type": "function",
                 "function": {
                     "name": t.name,
-                    "description": t.desc,
-                    "parameters": serde_json::from_str::<Value>(t.params).unwrap_or(json!({"type":"object","properties":{}}))
+                    "description": describe(policy, t.desc),
+                    "parameters": parameters(policy, t.params)
                 }
             })
         })
@@ -111,26 +167,26 @@ pub fn openai_tools(readonly: bool, with_search: bool) -> Value {
     Value::Array(list)
 }
 
-pub fn anthropic_tools(readonly: bool, with_search: bool) -> Value {
-    let list: Vec<Value> = tool_specs(readonly, with_search)
+pub fn anthropic_tools(policy: &Policy, with_search: bool) -> Value {
+    let list: Vec<Value> = tool_specs(policy, with_search)
         .map(|t| {
             json!({
                 "name": t.name,
-                "description": t.desc,
-                "input_schema": serde_json::from_str::<Value>(t.params).unwrap_or(json!({"type":"object","properties":{}}))
+                "description": describe(policy, t.desc),
+                "input_schema": parameters(policy, t.params)
             })
         })
         .collect();
     Value::Array(list)
 }
 
-pub fn gemini_tools(readonly: bool, with_search: bool) -> Value {
-    let list: Vec<Value> = tool_specs(readonly, with_search)
+pub fn gemini_tools(policy: &Policy, with_search: bool) -> Value {
+    let list: Vec<Value> = tool_specs(policy, with_search)
         .map(|t| {
             json!({
                 "name": t.name,
-                "description": t.desc,
-                "parameters": serde_json::from_str::<Value>(t.params).unwrap_or(json!({"type":"object","properties":{}}))
+                "description": describe(policy, t.desc),
+                "parameters": parameters(policy, t.params)
             })
         })
         .collect();
@@ -141,6 +197,7 @@ pub struct ApprovalPreview {
     pub summary: String,
     pub detail: String,
     pub kind: String,
+    pub reason: String,
 }
 
 pub struct FileChangeInfo {
@@ -192,6 +249,7 @@ pub fn preview(name: &str, args: &Value, root: Option<&str>) -> ApprovalPreview 
                 summary: format!("写入 {path}"),
                 detail: diff_text(&old, new),
                 kind: "write".to_string(),
+                reason: reason_of(args),
             }
         }
         "edit" => {
@@ -205,6 +263,7 @@ pub fn preview(name: &str, args: &Value, root: Option<&str>) -> ApprovalPreview 
                 summary: format!("编辑 {path}"),
                 detail: diff_text(&old_file, &updated),
                 kind: "edit".to_string(),
+                reason: reason_of(args),
             }
         }
         "bash" => {
@@ -218,17 +277,20 @@ pub fn preview(name: &str, args: &Value, root: Option<&str>) -> ApprovalPreview 
                 summary: "执行命令".to_string(),
                 detail,
                 kind: "bash".to_string(),
+                reason: reason_of(args),
             }
         }
         "fetch" => ApprovalPreview {
             summary: format!("读取 {}", args["url"].as_str().unwrap_or("")),
             detail: String::new(),
             kind: "fetch".to_string(),
+            reason: reason_of(args),
         },
         "websearch" => ApprovalPreview {
             summary: format!("搜索 {}", args["query"].as_str().unwrap_or("")),
             detail: String::new(),
             kind: "search".to_string(),
+            reason: reason_of(args),
         },
         "agent" => {
             let prompt = args["prompt"].as_str().unwrap_or("");
@@ -241,12 +303,14 @@ pub fn preview(name: &str, args: &Value, root: Option<&str>) -> ApprovalPreview 
                 },
                 detail: prompt.to_string(),
                 kind: "agent".to_string(),
+                reason: reason_of(args),
             }
         }
         _ => ApprovalPreview {
             summary: format!("{name} {}", serde_json::to_string(args).unwrap_or_default()),
             detail: String::new(),
             kind: "read".to_string(),
+            reason: reason_of(args),
         },
     }
 }
@@ -345,9 +409,10 @@ pub fn execute_tracked(
     args: &Value,
     root: Option<&str>,
     web: &WebCtx,
+    sandbox: Option<&Sandbox>,
 ) -> Executed {
     if name != "write" && name != "edit" {
-        return run(name, args, root, web)
+        return run(name, args, root, web, sandbox)
             .unwrap_or_else(|e| Executed::plain(format!("error: {e}")));
     }
 
@@ -357,7 +422,7 @@ pub fn execute_tracked(
     let before = snapshot(&abs);
     let recorded = before.is_ok();
     let before = before.ok().flatten();
-    let mut output = run(name, args, root, web)
+    let mut output = run(name, args, root, web, sandbox)
         .unwrap_or_else(|e| Executed::plain(format!("error: {e}")));
     if output.text.starts_with("error:") {
         return output;
@@ -374,7 +439,13 @@ pub fn execute_tracked(
 }
 
 // 联网工具交给 web 模块
-fn run(name: &str, args: &Value, root: Option<&str>, web: &WebCtx) -> Result<Executed, String> {
+fn run(
+    name: &str,
+    args: &Value,
+    root: Option<&str>,
+    web: &WebCtx,
+    sandbox: Option<&Sandbox>,
+) -> Result<Executed, String> {
     match name {
         "fetch" | "websearch" => {
             let found = crate::web::execute(name, args, web)?;
@@ -384,15 +455,23 @@ fn run(name: &str, args: &Value, root: Option<&str>, web: &WebCtx) -> Result<Exe
                 change: None,
             })
         }
-        other => run_local(other, args, root).map(Executed::plain),
+        other => run_local(other, args, root, sandbox).map(Executed::plain),
     }
 }
 
-fn run_local(name: &str, args: &Value, root: Option<&str>) -> Result<String, String> {
+fn run_local(
+    name: &str,
+    args: &Value,
+    root: Option<&str>,
+    sandbox: Option<&Sandbox>,
+) -> Result<String, String> {
     match name {
         "read" => {
             let path = args["path"].as_str().ok_or("缺 path")?;
             let abs = resolve(root, path);
+            if let Some(sandbox) = sandbox {
+                sandbox.check(&abs)?;
+            }
             let text = match fs::read_to_string(&abs) {
                 Ok(t) => t,
                 Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
@@ -425,6 +504,9 @@ fn run_local(name: &str, args: &Value, root: Option<&str>) -> Result<String, Str
             let path = args["path"].as_str().ok_or("缺 path")?;
             let content = args["content"].as_str().unwrap_or("");
             let abs = resolve(root, path);
+            if let Some(sandbox) = sandbox {
+                sandbox.check(&abs)?;
+            }
             let before = fs::read_to_string(&abs).unwrap_or_default();
             if let Some(parent) = abs.parent() {
                 let _ = fs::create_dir_all(parent);
@@ -442,6 +524,9 @@ fn run_local(name: &str, args: &Value, root: Option<&str>) -> Result<String, Str
             let old = args["old"].as_str().ok_or("缺 old")?;
             let new = args["new"].as_str().unwrap_or("");
             let abs = resolve(root, path);
+            if let Some(sandbox) = sandbox {
+                sandbox.check(&abs)?;
+            }
             let text = fs::read_to_string(&abs).map_err(|e| e.to_string())?;
             if !text.contains(old) {
                 return Err("未找到待替换文本".to_string());
@@ -458,6 +543,9 @@ fn run_local(name: &str, args: &Value, root: Option<&str>) -> Result<String, Str
         "list" => {
             let path = args["path"].as_str().unwrap_or(".");
             let abs = resolve(root, path);
+            if let Some(sandbox) = sandbox {
+                sandbox.check(&abs)?;
+            }
             let mut out: Vec<String> = Vec::new();
             for entry in fs::read_dir(&abs).map_err(|e| e.to_string())? {
                 let entry = entry.map_err(|e| e.to_string())?;
@@ -471,15 +559,21 @@ fn run_local(name: &str, args: &Value, root: Option<&str>) -> Result<String, Str
         "find" => {
             let pattern = args["pattern"].as_str().ok_or("缺 pattern")?;
             let base = resolve(root, args["path"].as_str().unwrap_or("."));
+            if let Some(sandbox) = sandbox {
+                sandbox.check(&base)?;
+            }
             let mut out: Vec<String> = Vec::new();
-            walk(&base, pattern, &mut out);
+            walk(&base, pattern, &mut out, sandbox);
             Ok(out.join("\n"))
         }
         "grep" => {
             let pattern = args["pattern"].as_str().ok_or("缺 pattern")?;
             let base = resolve(root, args["path"].as_str().unwrap_or("."));
+            if let Some(sandbox) = sandbox {
+                sandbox.check(&base)?;
+            }
             let mut out: Vec<String> = Vec::new();
-            grep_dir(&base, pattern, &mut out);
+            grep_dir(&base, pattern, &mut out, sandbox);
             Ok(out.join("\n"))
         }
         "bash" => {
@@ -624,7 +718,12 @@ fn read_stream<R: std::io::Read>(
     }
 }
 
-fn walk(dir: &Path, pattern: &str, out: &mut Vec<String>) {
+fn walk(dir: &Path, pattern: &str, out: &mut Vec<String>, sandbox: Option<&Sandbox>) {
+    if let Some(sandbox) = sandbox {
+        if sandbox.check(dir).is_err() {
+            return;
+        }
+    }
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -635,7 +734,7 @@ fn walk(dir: &Path, pattern: &str, out: &mut Vec<String>) {
             out.push(path.display().to_string());
         }
         if path.is_dir() {
-            walk(&path, pattern, out);
+            walk(&path, pattern, out, sandbox);
         }
     }
 }
@@ -653,15 +752,25 @@ fn glob_match(pattern: &str, name: &str) -> bool {
     name == pattern
 }
 
-fn grep_dir(dir: &Path, pattern: &str, out: &mut Vec<String>) {
+fn grep_dir(dir: &Path, pattern: &str, out: &mut Vec<String>, sandbox: Option<&Sandbox>) {
+    if let Some(sandbox) = sandbox {
+        if sandbox.check(dir).is_err() {
+            return;
+        }
+    }
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            grep_dir(&path, pattern, out);
+            grep_dir(&path, pattern, out, sandbox);
             continue;
+        }
+        if let Some(sandbox) = sandbox {
+            if sandbox.check(&path).is_err() {
+                continue;
+            }
         }
         let Ok(text) = fs::read_to_string(&path) else {
             continue;
@@ -672,4 +781,56 @@ fn grep_dir(dir: &Path, pattern: &str, out: &mut Vec<String>) {
             }
         }
     }
+}
+
+// 调用理由
+pub fn reason_of(args: &Value) -> String {
+    args["reason"].as_str().unwrap_or("").trim().to_string()
+}
+
+// 阻止结果
+pub fn blocked(name: &str, args: &Value) -> ApprovalPreview {
+    ApprovalPreview {
+        summary: format!("{name} 已阻止"),
+        detail: String::new(),
+        kind: kind_of(name).to_string(),
+        reason: reason_of(args),
+    }
+}
+
+// 模式守卫
+pub fn guard(
+    policy: &Policy,
+    sandbox: Option<&Sandbox>,
+    name: &str,
+    args: &Value,
+    root: Option<&str>,
+) -> Result<(), String> {
+    if !policy.visible(name) {
+        return Err(format!("{} 禁止 {name}", policy.label));
+    }
+    if policy.reason && reason_of(args).is_empty() {
+        return Err("缺 reason".to_string());
+    }
+    if name == "bash" {
+        let command = args["command"].as_str().unwrap_or("");
+        if policy.shell_readonly {
+            crate::shell::readonly_check(command)?;
+        }
+        if let Some(sandbox) = sandbox {
+            let cwd = resolve(root, args["cwd"].as_str().unwrap_or("."));
+            sandbox.check_command(&cwd, command)?;
+        }
+        return Ok(());
+    }
+    let Some(sandbox) = sandbox else {
+        return Ok(());
+    };
+    let path = match name {
+        "read" | "write" | "edit" | "list" | "find" | "grep" => {
+            args["path"].as_str().unwrap_or(".")
+        }
+        _ => return Ok(()),
+    };
+    sandbox.check(&resolve(root, path))
 }

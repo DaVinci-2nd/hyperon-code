@@ -1,6 +1,6 @@
 import * as api from "../api";
-import { state, rememberComposer } from "../state";
-import type { Attachment, Message, Part } from "../types";
+import { MODES, MODE_LABEL, sessionMode, state, rememberComposer } from "../state";
+import type { AgentMode, Attachment, Message, Part } from "../types";
 import { buildChip, uploadFile, warnText } from "./attach";
 import {
   beginApproval,
@@ -33,6 +33,7 @@ const THINK_LABEL: Record<string, string> = {
 const ALL_THINK_LEVELS: string[] = ["off", "low", "medium", "high", "max"];
 
 let usageTagEl: HTMLElement | null = null;
+let modeSelectEl: HTMLSelectElement | null = null;
 let lastUsage: {
   sessionId: string;
   used: number;
@@ -94,6 +95,17 @@ export function refreshUsageDisplay(): void {
   if (usageTagEl) void refreshUsageInto(usageTagEl);
 }
 
+// 模式下拉同步
+export function refreshModeSelect(): void {
+  if (!modeSelectEl) return;
+  const value = sessionMode();
+  modeSelectEl.value = value;
+  modeSelectEl.classList.toggle("is-readonly", value === "readonly");
+  modeSelectEl.classList.toggle("is-strict", value === "strict");
+  // 流式无会话禁用
+  modeSelectEl.disabled = !state.currentSessionId || state.streaming;
+}
+
 export function buildComposer(onDone: () => void): HTMLElement {
   const box = el("div", "composer");
 
@@ -151,6 +163,24 @@ export function buildComposer(onDone: () => void): HTMLElement {
       paintChips();
     }
   };
+
+  const mode = el("select", "composer-select");
+  MODES.forEach((key) => mode.appendChild(option(MODE_LABEL[key], key)));
+  modeSelectEl = mode;
+  mode.addEventListener("change", async () => {
+    const session = state.sessions.find((s) => s.id === state.currentSessionId);
+    if (!session) return;
+    const next = mode.value as AgentMode;
+    session.mode = next;
+    refreshModeSelect();
+    try {
+      await api.updateSessionMode(session.id, next);
+    } catch {
+      /* 保存失败不打断界面 */
+    }
+  });
+  bar.appendChild(mode);
+  refreshModeSelect();
 
   const model = el("select", "composer-select");
   if (state.providers.length === 0) {
@@ -264,6 +294,7 @@ export function buildComposer(onDone: () => void): HTMLElement {
     } else {
       setSendIdle();
     }
+    refreshModeSelect();
   };
 
   syncSendState();
@@ -491,6 +522,7 @@ export function buildComposer(onDone: () => void): HTMLElement {
               tool_name: event.tool,
               tool_args: "",
               running: true,
+              reason: event.reason,
             });
             toolIndex.set(event.id, parts.length - 1);
             current = null;
@@ -512,6 +544,7 @@ export function buildComposer(onDone: () => void): HTMLElement {
               part.detail = event.detail;
               part.meta = event.meta;
               part.ok = event.ok;
+              part.reason = event.reason;
               part.running = false;
               schedule(index);
             } else {
@@ -523,6 +556,7 @@ export function buildComposer(onDone: () => void): HTMLElement {
                 detail: event.detail,
                 meta: event.meta,
                 ok: event.ok,
+                reason: event.reason,
               });
               current = null;
               schedule(parts.length - 1);

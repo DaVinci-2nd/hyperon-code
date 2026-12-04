@@ -913,6 +913,15 @@ select {
   outline: none;
 }
 
+.composer-select.is-readonly {
+  border-color: var(--accent);
+}
+
+.composer-select.is-strict {
+  border-color: #c9a227;
+  color: #c9a227;
+}
+
 .composer-spacer {
   flex: 1;
 }
@@ -1847,6 +1856,17 @@ select {
   word-break: break-all;
 }
 
+.approval-reason {
+  padding: 4px 8px;
+  margin-bottom: 10px;
+  border-left: 2px solid var(--accent);
+  font-size: 12px;
+}
+
+.approval-reason[hidden] {
+  display: none;
+}
+
 .diff {
   border: 1px solid var(--border);
   border-radius: var(--radius);
@@ -1962,6 +1982,14 @@ select {
 .tool-body {
   font-family: var(--font-mono);
   min-width: 0;
+}
+
+.tool-reason {
+  margin-bottom: 6px;
+  padding-left: 8px;
+  border-left: 2px solid var(--accent);
+  color: var(--muted);
+  font-size: 12px;
 }
 
 .subagent-flow {

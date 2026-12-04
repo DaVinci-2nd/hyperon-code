@@ -1,5 +1,7 @@
 use crate::approval::Pending;
+use crate::mode::Policy;
 use crate::presets;
+use crate::sandbox::Sandbox;
 use crate::store::{Attachment, Part, Provider};
 use crate::subagent;
 use crate::tools::{self, FileChangeInfo};
@@ -47,6 +49,7 @@ pub enum StreamEvent {
         id: String,
         summary: String,
         append: String,
+        reason: String,
     },
     Approval {
         id: String,
@@ -54,11 +57,13 @@ pub enum StreamEvent {
         summary: String,
         detail: String,
         kind: String,
+        reason: String,
     },
     ToolStart {
         id: String,
         tool: String,
         summary: String,
+        reason: String,
     },
     ToolDelta {
         id: String,
@@ -71,6 +76,7 @@ pub enum StreamEvent {
         meta: String,
         tool: String,
         ok: bool,
+        reason: String,
     },
     Usage {
         prompt_tokens: u64,
@@ -217,9 +223,11 @@ pub struct ToolCall {
 
 pub struct Ctx {
     pub root: Option<String>,
+    // 严格模式沙箱
+    pub sandbox: Option<Sandbox>,
     pub pending: Arc<Pending>,
     pub cancel: Arc<AtomicBool>,
-    pub readonly: bool,
+    pub policy: Policy,
     pub subagent_prompt: String,
     pub web: WebCtx,
 }
@@ -274,6 +282,7 @@ pub async fn stream(
                     tool_args: String::new(),
                     children: Vec::new(),
                     meta: String::new(),
+                    reason: String::new(),
                 });
                 sink(StreamEvent::Error { message: err });
                 return Ok(total);
@@ -294,7 +303,7 @@ pub async fn stream(
                 return Ok(total);
             }
 
-            if calls[i].name == tools::AGENT_TOOL && !ctx.readonly {
+            if calls[i].name == tools::AGENT_TOOL && ctx.policy.agent {
                 let mut j = i;
                 while j < calls.len() && calls[j].name == tools::AGENT_TOOL {
                     j += 1;
@@ -307,43 +316,43 @@ pub async fn stream(
             let call = &calls[i];
             total.tool_calls.push(call.clone());
 
-            let preview = tools::preview(&call.name, &call.args, ctx.root.as_deref());
-            let approved = if ctx.readonly {
-                true
-            } else if tools::needs_approval(&call.name) {
-                let id = call.id.clone();
-                if !round.announced.contains(&id) {
-                    sink(StreamEvent::ApprovalStart {
-                        id: id.clone(),
-                        tool: call.name.clone(),
-                        kind: tap_kind(&call.name).to_string(),
-                    });
-                }
-                let rx = ctx.pending.register(&id);
-                if ctx.cancel.load(Ordering::Relaxed) {
-                    ctx.pending.resolve(&id, false);
-                }
-                sink(StreamEvent::Approval {
-                    id: id.clone(),
-                    tool: call.name.clone(),
-                    summary: preview.summary.clone(),
-                    detail: preview.detail.clone(),
-                    kind: preview.kind.clone(),
-                });
-                rx.await.unwrap_or(false)
+            // 守卫失败阻止
+            let verdict = tools::guard(
+                &ctx.policy,
+                ctx.sandbox.as_ref(),
+                &call.name,
+                &call.args,
+                ctx.root.as_deref(),
+            );
+            let preview = if verdict.is_ok() {
+                tools::preview(&call.name, &call.args, ctx.root.as_deref())
+            } else {
+                tools::blocked(&call.name, &call.args)
+            };
+            let approved = if verdict.is_err() {
+                false
+            } else if ctx.policy.reviewed(&call.name) {
+                ask(
+                    ctx,
+                    &sink,
+                    call,
+                    &preview,
+                    round.announced.contains(&call.id),
+                )
+                .await
             } else {
                 true
             };
 
-            let blocked = ctx.readonly && !tools::is_readonly(&call.name);
             let mut produced: Option<FileChangeInfo> = None;
-            let (result, meta, ok) = if blocked {
-                ("error: 只读环境".to_string(), String::new(), false)
+            let (result, meta, ok) = if let Err(err) = verdict {
+                (format!("error: {err}"), String::new(), false)
             } else if approved {
                 sink(StreamEvent::ToolStart {
                     id: call.id.clone(),
                     tool: call.name.clone(),
                     summary: preview.summary.clone(),
+                    reason: preview.reason.clone(),
                 });
                 if call.name == "bash" {
                     let args = call.args.clone();
@@ -368,8 +377,9 @@ pub async fn stream(
                     let root = ctx.root.clone();
                     let name = call.name.clone();
                     let web = ctx.web.clone();
+                    let sandbox = ctx.sandbox.clone();
                     let output = tokio::task::spawn_blocking(move || {
-                        tools::execute_tracked(&name, &args, root.as_deref(), &web)
+                        tools::execute_tracked(&name, &args, root.as_deref(), &web, sandbox.as_ref())
                     })
                     .await
                     .unwrap_or_else(|error| tools::Executed::plain(format!("error: {error}")));
@@ -394,6 +404,7 @@ pub async fn stream(
                 tool_args: serde_json::to_string(&call.args).unwrap_or_default(),
                 children: Vec::new(),
                 meta: meta.clone(),
+                reason: preview.reason.clone(),
             });
 
             sink(StreamEvent::ToolEnd {
@@ -403,6 +414,7 @@ pub async fn stream(
                 meta,
                 tool: call.name.clone(),
                 ok,
+                reason: preview.reason.clone(),
             });
 
             messages.push(build_tool_result(provider, call, &result));
@@ -419,8 +431,70 @@ async fn run_agent_batch(
     total: &mut Acc,
     messages: &mut Vec<ChatMessage>,
 ) {
+    // 审批通过名单
+    let mut accepted: Vec<&ToolCall> = Vec::new();
+    let mut previews: Vec<tools::ApprovalPreview> = Vec::new();
     for call in calls {
         total.tool_calls.push(call.clone());
+        let verdict = tools::guard(
+            &ctx.policy,
+            ctx.sandbox.as_ref(),
+            &call.name,
+            &call.args,
+            ctx.root.as_deref(),
+        );
+        let preview = if verdict.is_ok() {
+            tools::preview(&call.name, &call.args, ctx.root.as_deref())
+        } else {
+            tools::blocked(&call.name, &call.args)
+        };
+        let outcome = if let Err(err) = verdict {
+            Err(format!("error: {err}"))
+        } else if ctx.policy.reviewed(&call.name) {
+            if ask(ctx, sink, call, &preview, false).await {
+                Ok(())
+            } else {
+                Err("user denied".to_string())
+            }
+        } else {
+            Ok(())
+        };
+        // 拒绝项回执
+        if let Err(result) = outcome {
+            total.parts.push(Part {
+                kind: "tool".to_string(),
+                text: String::new(),
+                summary: preview.summary.clone(),
+                detail: result.clone(),
+                ok: false,
+                tool_call_id: call.id.clone(),
+                tool_name: call.name.clone(),
+                tool_args: serde_json::to_string(&call.args).unwrap_or_default(),
+                children: Vec::new(),
+                meta: String::new(),
+                reason: preview.reason.clone(),
+            });
+            sink(StreamEvent::ToolEnd {
+                id: call.id.clone(),
+                summary: preview.summary.clone(),
+                detail: result.clone(),
+                meta: String::new(),
+                tool: call.name.clone(),
+                ok: false,
+                reason: preview.reason.clone(),
+            });
+            messages.push(build_tool_result(provider, call, &result));
+            continue;
+        }
+        accepted.push(call);
+        previews.push(preview);
+    }
+
+    if accepted.is_empty() {
+        return;
+    }
+
+    for call in &accepted {
         let prompt = call.args["prompt"].as_str().unwrap_or("");
         sink(StreamEvent::SubagentStart {
             id: call.id.clone(),
@@ -428,18 +502,19 @@ async fn run_agent_batch(
         });
     }
 
-    let prompts: Vec<String> = calls
+    let prompts: Vec<String> = accepted
         .iter()
         .map(|call| call.args["prompt"].as_str().unwrap_or("").to_string())
         .collect();
 
-    let futures = calls.iter().zip(prompts.iter()).map(|(call, prompt)| {
+    let futures = accepted.iter().zip(prompts.iter()).map(|(call, prompt)| {
         subagent::run(
             provider,
             prompt,
             &ctx.subagent_prompt,
             &call.id,
             ctx.root.clone(),
+            ctx.sandbox.clone(),
             ctx.pending.clone(),
             ctx.cancel.clone(),
             sink,
@@ -447,8 +522,7 @@ async fn run_agent_batch(
     });
     let outcomes = join_all(futures).await;
 
-    for (call, outcome) in calls.iter().zip(outcomes) {
-        let preview = tools::preview(&call.name, &call.args, ctx.root.as_deref());
+    for ((call, outcome), preview) in accepted.iter().zip(outcomes).zip(previews.iter()) {
         let result = if outcome.content.trim().is_empty() {
             if outcome.ok {
                 "（子代理无正文）".to_string()
@@ -470,15 +544,17 @@ async fn run_agent_batch(
             tool_args: serde_json::to_string(&call.args).unwrap_or_default(),
             children: outcome.parts,
             meta: String::new(),
+            reason: preview.reason.clone(),
         });
 
         sink(StreamEvent::ToolEnd {
             id: call.id.clone(),
-            summary: preview.summary,
+            summary: preview.summary.clone(),
             detail: result.clone(),
             meta: String::new(),
             tool: call.name.clone(),
             ok: outcome.ok,
+            reason: preview.reason.clone(),
         });
         sink(StreamEvent::SubagentEnd {
             id: call.id.clone(),
@@ -497,9 +573,8 @@ async fn run_round(
     acc: &mut Acc,
     ctx: &Ctx,
 ) -> Result<Vec<ToolCall>, String> {
-    // 子代理没有审批环节
-    // 不开放联网搜索
-    let with_search = !ctx.readonly && ctx.web.search.is_some();
+    // 联网搜索开放判定
+    let with_search = ctx.policy.search && ctx.web.search.is_some();
     match provider.protocol.as_str() {
         "anthropic" => {
             stream_anthropic(
@@ -509,7 +584,7 @@ async fn run_round(
                 sink,
                 acc,
                 &ctx.cancel,
-                ctx.readonly,
+                &ctx.policy,
                 with_search,
             )
             .await
@@ -522,7 +597,7 @@ async fn run_round(
                 sink,
                 acc,
                 &ctx.cancel,
-                ctx.readonly,
+                &ctx.policy,
                 with_search,
             )
             .await
@@ -535,12 +610,42 @@ async fn run_round(
                 sink,
                 acc,
                 &ctx.cancel,
-                ctx.readonly,
+                &ctx.policy,
                 with_search,
             )
             .await
         }
     }
+}
+
+// 审批等待
+async fn ask(
+    ctx: &Ctx,
+    sink: &EventSink,
+    call: &ToolCall,
+    preview: &tools::ApprovalPreview,
+    announced: bool,
+) -> bool {
+    if !announced {
+        sink(StreamEvent::ApprovalStart {
+            id: call.id.clone(),
+            tool: call.name.clone(),
+            kind: tap_kind(&call.name).to_string(),
+        });
+    }
+    let rx = ctx.pending.register(&call.id);
+    if ctx.cancel.load(Ordering::Relaxed) {
+        ctx.pending.resolve(&call.id, false);
+    }
+    sink(StreamEvent::Approval {
+        id: call.id.clone(),
+        tool: call.name.clone(),
+        summary: preview.summary.clone(),
+        detail: preview.detail.clone(),
+        kind: preview.kind.clone(),
+        reason: preview.reason.clone(),
+    });
+    rx.await.unwrap_or(false)
 }
 
 fn build_assistant_call(content: &str, calls: &[ToolCall]) -> ChatMessage {
@@ -627,6 +732,7 @@ fn emit_delta(sink: &EventSink, acc: &mut Acc, text: &str) {
             tool_args: String::new(),
             children: Vec::new(),
             meta: String::new(),
+            reason: String::new(),
         });
     }
     let now = Instant::now();
@@ -672,6 +778,7 @@ fn emit_reasoning(sink: &EventSink, acc: &mut Acc, text: &str) {
             tool_args: String::new(),
             children: Vec::new(),
             meta: String::new(),
+            reason: String::new(),
         });
     }
     let now = Instant::now();
@@ -884,7 +991,7 @@ fn build_openai_body(
     provider: &Provider,
     messages: &[ChatMessage],
     system_prompt: &str,
-    readonly: bool,
+    policy: &Policy,
     with_search: bool,
 ) -> Value {
     let host = provider.base_url.to_lowercase();
@@ -921,7 +1028,7 @@ fn build_openai_body(
         "messages": list,
         "stream": true,
         "stream_options": { "include_usage": true },
-        "tools": tools::openai_tools(readonly, with_search),
+        "tools": tools::openai_tools(policy, with_search),
     });
 
     if presets::is_thinking_on(&provider.thinking) {
@@ -977,10 +1084,10 @@ async fn stream_openai(
     sink: &EventSink,
     acc: &mut Acc,
     cancel: &Arc<AtomicBool>,
-    readonly: bool,
+    policy: &Policy,
     with_search: bool,
 ) -> Result<Vec<ToolCall>, String> {
-    let body = build_openai_body(provider, messages, system_prompt, readonly, with_search);
+    let body = build_openai_body(provider, messages, system_prompt, policy, with_search);
     let url = format!("{}/chat/completions", provider.base_url.trim_end_matches('/'));
     let client = reqwest::Client::new();
     let resp = client
@@ -1069,7 +1176,7 @@ async fn stream_openai(
                     }
                     if taps[idx].is_none() && !collected[idx].1.is_empty() {
                         let name = collected[idx].1.clone();
-                        if !readonly && tools::needs_approval(&name) {
+                        if policy.reviewed(&name) {
                             if collected[idx].0.is_empty() {
                                 collected[idx].0 = crate::store::new_id();
                             }
@@ -1117,6 +1224,7 @@ struct TapState {
     tool: String,
     kind: String,
     summary: String,
+    reason: String,
     body: String,
     published: usize,
     last: Instant,
@@ -1128,6 +1236,7 @@ impl TapState {
             tool: tool.to_string(),
             kind: tap_kind(tool).to_string(),
             summary: String::new(),
+            reason: String::new(),
             body: String::new(),
             published: 0,
             last: Instant::now(),
@@ -1136,15 +1245,7 @@ impl TapState {
 }
 
 fn tap_kind(tool: &str) -> &'static str {
-    match tool {
-        "write" => "write",
-        "edit" => "edit",
-        "bash" => "bash",
-        "fetch" => "fetch",
-        "websearch" => "search",
-        "agent" => "agent",
-        _ => "read",
-    }
+    tools::kind_of(tool)
 }
 
 fn tap_preview(state: &TapState, raw: &str) -> (String, String) {
@@ -1201,6 +1302,11 @@ fn tap_feed(state: &mut TapState, raw: &str, id: &str, sink: &EventSink) {
     state.last = now;
 
     let (summary, body) = tap_preview(state, raw);
+    // 理由提取
+    let reason = partial_fields(raw)
+        .get("reason")
+        .cloned()
+        .unwrap_or_default();
     if !body.starts_with(&state.body) {
         state.published = 0;
     }
@@ -1213,14 +1319,16 @@ fn tap_feed(state: &mut TapState, raw: &str, id: &str, sink: &EventSink) {
     };
     state.published = state.body.len();
 
-    if append.is_empty() && summary == state.summary {
+    if append.is_empty() && summary == state.summary && reason == state.reason {
         return;
     }
     state.summary = summary.clone();
+    state.reason = reason.clone();
     sink(StreamEvent::ApprovalDelta {
         id: id.to_string(),
         summary,
         append,
+        reason,
     });
 }
 
@@ -1336,7 +1444,7 @@ fn build_anthropic_body(
     provider: &Provider,
     messages: &[ChatMessage],
     system_prompt: &str,
-    readonly: bool,
+    policy: &Policy,
     with_search: bool,
 ) -> Value {
     let mut list: Vec<Value> = messages.iter().map(anthropic_message).collect();
@@ -1362,7 +1470,7 @@ fn build_anthropic_body(
         "stream": true,
     });
 
-    let mut tool_list = tools::anthropic_tools(readonly, with_search);
+    let mut tool_list = tools::anthropic_tools(policy, with_search);
     if let Some(arr) = tool_list.as_array_mut() {
         if let Some(last) = arr.last_mut() {
             last["cache_control"] = json!({ "type": "ephemeral" });
@@ -1470,10 +1578,10 @@ async fn stream_anthropic(
     sink: &EventSink,
     acc: &mut Acc,
     cancel: &Arc<AtomicBool>,
-    readonly: bool,
+    policy: &Policy,
     with_search: bool,
 ) -> Result<Vec<ToolCall>, String> {
-    let body = build_anthropic_body(provider, messages, system_prompt, readonly, with_search);
+    let body = build_anthropic_body(provider, messages, system_prompt, policy, with_search);
     let url = format!("{}/messages", provider.base_url.trim_end_matches('/'));
     let client = reqwest::Client::new();
     let resp = client
@@ -1552,7 +1660,7 @@ async fn stream_anthropic(
                             .as_str()
                             .unwrap_or("")
                             .to_string();
-                        let tap = if !name.is_empty() && !readonly && tools::needs_approval(&name) {
+                        let tap = if !name.is_empty() && policy.reviewed(&name) {
                             sink(StreamEvent::ApprovalStart {
                                 id: id.clone(),
                                 tool: name.clone(),
@@ -1613,12 +1721,12 @@ fn build_gemini_body(
     messages: &[ChatMessage],
     system_prompt: &str,
     provider: &Provider,
-    readonly: bool,
+    policy: &Policy,
     with_search: bool,
 ) -> Value {
     let contents: Vec<Value> = messages.iter().map(gemini_content).collect();
 
-    let list = tools::gemini_tools(readonly, with_search);
+    let list = tools::gemini_tools(policy, with_search);
     let mut body = json!({ "contents": contents, "tools": list });
 
     let mut gen = json!({});
@@ -1700,10 +1808,10 @@ async fn stream_gemini(
     sink: &EventSink,
     acc: &mut Acc,
     cancel: &Arc<AtomicBool>,
-    readonly: bool,
+    policy: &Policy,
     with_search: bool,
 ) -> Result<Vec<ToolCall>, String> {
-    let body = build_gemini_body(messages, system_prompt, provider, readonly, with_search);
+    let body = build_gemini_body(messages, system_prompt, provider, policy, with_search);
     let url = format!(
         "{}/models/{}:streamGenerateContent?alt=sse&key={}",
         provider.base_url.trim_end_matches('/'),
