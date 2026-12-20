@@ -12,6 +12,7 @@ import bash from "highlight.js/lib/languages/bash";
 import sql from "highlight.js/lib/languages/sql";
 import yaml from "highlight.js/lib/languages/yaml";
 import markdown from "highlight.js/lib/languages/markdown";
+import { COPY_ICON } from "./icons";
 
 hljs.registerLanguage("javascript", javascript);
 hljs.registerLanguage("js", javascript);
@@ -59,7 +60,7 @@ md.renderer.rules.fence = (tokens, idx) => {
     `<div class="code-block">` +
     `<div class="code-head">` +
     `<span class="code-lang">${escapeHtml(label)}</span>` +
-    `<button class="code-copy" type="button">复制</button>` +
+    `<button class="code-copy" type="button" title="复制代码">${COPY_ICON}</button>` +
     `</div>` +
     `<pre class="code-pre"><code class="hljs">${body}</code></pre>` +
     `</div>`

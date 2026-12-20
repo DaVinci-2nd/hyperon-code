@@ -1,4 +1,5 @@
 import * as api from "../api";
+import { COPIED_ICON, COPY_ICON, ROLLBACK_ICON } from "../icons";
 import { renderMarkdown } from "../markdown";
 import { state } from "../state";
 import type { Attachment, FetchMeta, Message, Part, SearchHit } from "../types";
@@ -426,7 +427,8 @@ function buildMeta(
     if (stats) meta.appendChild(el("span", "msg-speed", stats));
   }
   if (!streaming) {
-    const copy = el("button", "msg-copy", "复制");
+    const copy = el("button", "msg-copy");
+    copy.innerHTML = COPY_ICON;
     copy.title = "复制正文";
     meta.appendChild(copy);
   }
@@ -446,7 +448,8 @@ function rerenderMessages(): void {
 }
 
 function rollbackButton(messageId: string): HTMLElement {
-  const btn = el("button", "rollback-btn", "回溯");
+  const btn = el("button", "rollback-btn");
+  btn.innerHTML = ROLLBACK_ICON;
   btn.title = "回溯到这条消息之前，并还原文件改动";
   if (state.streaming) {
     btn.classList.add("is-disabled");
@@ -549,11 +552,10 @@ function messageCopyText(id: string): string {
   return text || message.content;
 }
 
-function withFeedback(button: HTMLElement, text: string): void {
-  const prev = button.textContent ?? "";
-  button.textContent = text;
+function withFeedback(button: HTMLElement, html: string, restore: string): void {
+  button.innerHTML = html;
   window.setTimeout(() => {
-    if (button.isConnected) button.textContent = prev;
+    if (button.isConnected) button.innerHTML = restore;
   }, 1200);
 }
 
@@ -574,7 +576,7 @@ function bindMessageActions(box: HTMLElement): void {
       const code = block?.querySelector("code");
       if (!code) return;
       void copyText(code.textContent ?? "").then((ok) => {
-        if (ok) withFeedback(codeBtn, "已复制");
+        if (ok) withFeedback(codeBtn, COPIED_ICON, COPY_ICON);
       });
       return;
     }
@@ -589,7 +591,7 @@ function bindMessageActions(box: HTMLElement): void {
     }
     if (!text) return;
     void copyText(text).then((ok) => {
-      if (ok) withFeedback(msgBtn, "已复制");
+      if (ok) withFeedback(msgBtn, COPIED_ICON, COPY_ICON);
     });
   });
 }

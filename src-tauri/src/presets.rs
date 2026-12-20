@@ -48,6 +48,9 @@ pub struct ModelWindow {
 }
 
 pub const MODEL_WINDOWS: &[ModelWindow] = &[
+    ModelWindow { id: "gpt-6.3-astra", window: 1_100_000 },
+    ModelWindow { id: "gpt-6.2-astra", window: 1_100_000 },
+    ModelWindow { id: "gpt-6.2-sol", window: 1_100_000 },
     ModelWindow { id: "gpt-6.1-terra", window: 1_100_000 },
     ModelWindow { id: "gpt-6.1-sol", window: 1_100_000 },
     ModelWindow { id: "gpt-6-astra", window: 1_100_000 },
@@ -58,6 +61,7 @@ pub const MODEL_WINDOWS: &[ModelWindow] = &[
     ModelWindow { id: "claude-haiku-5-5", window: 1_000_000 },
     ModelWindow { id: "claude-sonnet-5-5", window: 1_000_000 },
     ModelWindow { id: "claude-opus-5-5", window: 1_000_000 },
+    ModelWindow { id: "gemini-helium", window: 1_048_576 },
     ModelWindow { id: "gemini-4-carbon", window: 1_048_576 },
     ModelWindow { id: "gemini-4-argon", window: 1_048_576 },
     ModelWindow { id: "gemini-4-hydrogen", window: 1_048_576 },
@@ -176,6 +180,9 @@ pub const PRESETS: &[Preset] = &[
         protocol: "openai",
         base_url: "https://api.openai.com/v1",
         models: &[
+            ModelSpec { id: "gpt-6.3-astra", thinking: THINK_FULL, kinds: KINDS_OPENAI },
+            ModelSpec { id: "gpt-6.2-astra", thinking: THINK_FULL, kinds: KINDS_OPENAI },
+            ModelSpec { id: "gpt-6.2-sol", thinking: THINK_FULL, kinds: KINDS_OPENAI },
             ModelSpec { id: "gpt-6.1-terra", thinking: THINK_FULL, kinds: KINDS_OPENAI },
             ModelSpec { id: "gpt-6.1-sol", thinking: THINK_FULL, kinds: KINDS_OPENAI },
             ModelSpec { id: "gpt-6-astra", thinking: THINK_FULL, kinds: KINDS_OPENAI },
@@ -206,6 +213,7 @@ pub const PRESETS: &[Preset] = &[
         protocol: "gemini",
         base_url: "https://generativelanguage.googleapis.com/v1beta",
         models: &[
+            ModelSpec { id: "gemini-helium", thinking: THINK_FULL, kinds: KINDS_GEMINI },
             ModelSpec { id: "gemini-4-carbon", thinking: THINK_FULL, kinds: KINDS_GEMINI },
             ModelSpec { id: "gemini-4-argon", thinking: THINK_FULL, kinds: KINDS_GEMINI },
             ModelSpec { id: "gemini-4-hydrogen", thinking: THINK_FULL, kinds: KINDS_GEMINI },
@@ -313,8 +321,12 @@ pub const PRESETS: &[Preset] = &[
         protocol: "openai",
         base_url: "https://openrouter.ai/api/v1",
         models: &[
+            ModelSpec { id: "openai/gpt-6.3-astra", thinking: THINK_FULL, kinds: KINDS_ROUTER },
+            ModelSpec { id: "openai/gpt-6.2-astra", thinking: THINK_FULL, kinds: KINDS_ROUTER },
+            ModelSpec { id: "openai/gpt-6.2-sol", thinking: THINK_FULL, kinds: KINDS_ROUTER },
             ModelSpec { id: "openai/gpt-6.1-terra", thinking: THINK_FULL, kinds: KINDS_ROUTER },
             ModelSpec { id: "anthropic/claude-fable-5-2", thinking: THINK_FULL, kinds: KINDS_ROUTER },
+            ModelSpec { id: "google/gemini-helium", thinking: THINK_FULL, kinds: KINDS_ROUTER },
             ModelSpec { id: "google/gemini-4-carbon", thinking: THINK_FULL, kinds: KINDS_ROUTER },
             ModelSpec { id: "x-ai/grok-4.7", thinking: THINK_FULL, kinds: KINDS_ROUTER },
             ModelSpec { id: "qwen/qwen4-max", thinking: THINK_FULL, kinds: KINDS_ROUTER },
@@ -385,7 +397,7 @@ pub fn openai_effort(model: &str, level: &str) -> Option<&'static str> {
 
 // hydrogen 与 neon 另有 xhigh
 pub fn gemini_level(model: &str, level: &str) -> Option<&'static str> {
-    let xhigh = model.contains("hydrogen") || model.contains("neon");
+    let xhigh = model.contains("hydrogen") || model.contains("neon") || model.contains("helium");
     match level {
         "off" | "low" => Some("low"),
         "medium" => Some("medium"),
